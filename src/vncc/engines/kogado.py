@@ -63,6 +63,77 @@ def _unpack_hypack_scripts(pak_path: Path, dest_dir: Path) -> tuple[int, int]:
     return extracted, compressed
 
 
+def _emit_kogado_line(
+    line: str,
+    rel: str,
+    extra: bool,
+    units: list[ScriptUnit],
+) -> None:
+    """Emit speaker/dialogue/narration units for a single Kogado text string."""
+    m_spk = _SPEAKER_BRACKET_RE.match(line)
+    if m_spk:
+        spk = m_spk.group(1).strip()
+        rest = m_spk.group(2).strip()
+        if spk:
+            units.append(
+                ScriptUnit(
+                    source_file=rel, kind="speaker", text=spk, speaker=spk, is_extra=extra
+                )
+            )
+        if rest and has_japanese(rest):
+            units.append(
+                ScriptUnit(
+                    source_file=rel,
+                    kind="dialogue",
+                    text=rest,
+                    speaker=spk or None,
+                    is_extra=extra,
+                )
+            )
+        return
+
+    kind = "dialogue" if line.startswith(("「", "『")) else "narration"
+    units.append(
+        ScriptUnit(source_file=rel, kind=kind, text=line, is_extra=extra)  # type: ignore[arg-type]
+    )
+
+
+def _parse_sr10_kgo(
+    blob: bytes,
+    rel: str,
+    extra: bool,
+    units: list[ScriptUnit],
+    skipped: list[SkippedUnit],
+) -> bool:
+    """Parse Symphonic Rain SR10 bytecode string pool (UTF-8 length-prefixed records)."""
+    if len(blob) < 64 or blob[:4] != b"SR10":
+        return False
+
+    str_off, str_sz, _str_cnt = struct.unpack_from("<III", blob, 52)
+    end = str_off + str_sz
+    if str_off < 64 or end > len(blob):
+        return False
+
+    pos = str_off
+    while pos + 2 <= end:
+        slen = struct.unpack_from("<H", blob, pos)[0]
+        if slen < 2 or pos + slen > end:
+            break
+        raw = blob[pos + 2 : pos + slen].rstrip(b"\x00")
+        pos += slen
+        if not raw:
+            continue
+        s = raw.decode("utf-8", errors="replace").strip()
+        if not s or not has_japanese(s):
+            continue
+        if any(ext in s.lower() for ext in (".png", ".bmp", ".ogg", ".wav", ".bgm")):
+            skipped.append(SkippedUnit(source_file=rel, text=s, reason="kogado_asset"))
+            continue
+        _emit_kogado_line(s, rel, extra, units)
+
+    return True
+
+
 class KogadoPlugin(EnginePlugin):
     engine_id = "kogado"
     display_name = "Kogado Studio (HyPack)"
@@ -128,32 +199,11 @@ class KogadoPlugin(EnginePlugin):
                     line = raw_line.strip()
                     if not line or line.startswith((";", "//")) or not has_japanese(line):
                         continue
-                    m_spk = _SPEAKER_BRACKET_RE.match(line)
-                    if m_spk:
-                        spk = m_spk.group(1).strip()
-                        rest = m_spk.group(2).strip()
-                        units.append(
-                            ScriptUnit(
-                                source_file=rel, kind="speaker", text=spk, speaker=spk, is_extra=extra
-                            )
-                        )
-                        if rest and has_japanese(rest):
-                            units.append(
-                                ScriptUnit(
-                                    source_file=rel,
-                                    kind="dialogue",
-                                    text=rest,
-                                    speaker=spk,
-                                    is_extra=extra,
-                                )
-                            )
-                    else:
-                        kind = "dialogue" if line.startswith(("「", "『")) else "narration"
-                        units.append(
-                            ScriptUnit(source_file=rel, kind=kind, text=line, is_extra=extra)  # type: ignore[arg-type]
-                        )
+                    _emit_kogado_line(line, rel, extra, units)
             else:
                 raw = p.read_bytes()
+                if _parse_sr10_kgo(raw, rel, extra, units, skipped):
+                    continue
                 for chunk in raw.split(b"\x00"):
                     if len(chunk) < 2:
                         continue
@@ -167,9 +217,6 @@ class KogadoPlugin(EnginePlugin):
                             SkippedUnit(source_file=rel, text=s, reason="kogado_asset")
                         )
                         continue
-                    kind = "dialogue" if s.startswith(("「", "『")) else "narration"
-                    units.append(
-                        ScriptUnit(source_file=rel, kind=kind, text=s, is_extra=extra)  # type: ignore[arg-type]
-                    )
+                    _emit_kogado_line(s, rel, extra, units)
 
         return ParseResult(units=units, skipped=skipped)

@@ -38,10 +38,15 @@ _ENGINE_ARCHIVE_EXTS: dict[str, tuple[str, ...]] = {
 }
 
 _MEDIA_STEM_RE = re.compile(
-    r"^(?:voice\d*|bgm\d*|se\d*|evimage\d*|bgimage\d*|fgimage\d*|evbg|evcg|evse|"
+    r"^(?:voice\d*|bgm\d*|se\d*|evimage\d*|bgimage\d*|fgimage\d*|evbg|evcg|evse|cgsys|ev\d+|"
     r"movie\d*|mv\d*|sound\d*|cg\d*|bak|char|grp|fnt|sysgrp)(?:[_\-.\d].*)?$",
     re.IGNORECASE,
 )
+_MEDIA_SUBDIRS = frozenset(
+    {"voice", "bgm", "se", "song", "movie", "music", "sound", "cg", "evimage", "bgimage", "fgimage"}
+)
+_SCRIPT_NAME_RE = re.compile(r"(?:script|scn|scenario)", re.IGNORECASE)
+_PATCH_NAME_RE = re.compile(r"^patch\d*", re.IGNORECASE)
 _NON_JA_LANG_PACK_RE = re.compile(r"(?:^|[_\-])(?:en|cn|zh|ru|tw|ko)(?:\.|$)", re.IGNORECASE)
 _JA_PACK_RE = re.compile(r"(?:^|[_\-])(?:ja|jp)(?:\.|$)", re.IGNORECASE)
 
@@ -137,12 +142,29 @@ def select_candidate_archives(game_dir: Path, engine_id: str) -> list[Path]:
     if not unique:
         return []
 
-    non_media = [p for p in unique if not _MEDIA_STEM_RE.match(p.stem)]
-    filtered = non_media or unique
+    def _in_media_subdir(p: Path) -> bool:
+        try:
+            parts = p.relative_to(ctx.root).parts[:-1]
+        except ValueError:
+            return False
+        return any(part.lower() in _MEDIA_SUBDIRS for part in parts)
+
+    non_media_dir = [p for p in unique if not _in_media_subdir(p)]
+    filtered = non_media_dir or unique
+
+    non_media = [p for p in filtered if not _MEDIA_STEM_RE.match(p.stem)]
+    filtered = non_media or filtered
 
     has_ja = any(_JA_PACK_RE.search(p.stem) for p in filtered)
     if has_ja:
         filtered = [p for p in filtered if not _NON_JA_LANG_PACK_RE.search(p.stem)] or filtered
+
+    if any(_SCRIPT_NAME_RE.search(p.stem) for p in filtered):
+        filtered = [
+            p
+            for p in filtered
+            if _SCRIPT_NAME_RE.search(p.stem) or _PATCH_NAME_RE.search(p.stem)
+        ] or filtered
 
     def _priority(p: Path) -> tuple[int, str]:
         low = p.name.lower()
