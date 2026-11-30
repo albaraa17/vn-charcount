@@ -30,12 +30,18 @@ def load_builtin_engines() -> None:
     from vncc.engines.catsystem2 import CatSystem2Plugin
     from vncc.engines.kirikiri_kag import KirikiriKagPlugin
     from vncc.engines.kirikiri_psb import KirikiriPsbPlugin
+    from vncc.engines.kogado import KogadoPlugin
+    from vncc.engines.leaf import LeafPlugin
+    from vncc.engines.lightvn import LightVnPlugin
     from vncc.engines.lucasystem import LucaSystemPlugin
+    from vncc.engines.majiro import MajiroPlugin
     from vncc.engines.nscripter import NScripterPlugin
     from vncc.engines.qlie import QliePlugin
     from vncc.engines.renpy import RenPyPlugin
     from vncc.engines.siglus import SiglusPlugin
+    from vncc.engines.softpal import SoftpalPlugin
     from vncc.engines.tyrano import TyranoPlugin
+    from vncc.engines.typemoon import TypeMoonPlugin
     from vncc.engines.unity import UnityPlugin
     from vncc.engines.willplus import WillPlusPlugin
     from vncc.engines.yuris import YurisPlugin
@@ -55,6 +61,12 @@ def load_builtin_engines() -> None:
         NScripterPlugin(),
         LucaSystemPlugin(),
         QliePlugin(),
+        MajiroPlugin(),
+        LeafPlugin(),
+        SoftpalPlugin(),
+        TypeMoonPlugin(),
+        KogadoPlugin(),
+        LightVnPlugin(),
     ):
         register_engine(plugin)
 
