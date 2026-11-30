@@ -122,6 +122,12 @@ class Phase6CalibrationTests(unittest.TestCase):
         self.assertTrue(is_extra_script("narci_onetwo/[タグ付き]安田台本.mjo"))
         self.assertFalse(is_extra_script("narci_onetwo/nar_a.mjo"))
 
+    def test_extra_script_sample_files(self) -> None:
+        self.assertTrue(is_extra_script("scripts/csv/sample.csv"))
+        self.assertTrue(is_extra_script("scripts/csv/sample0.csv"))
+        self.assertTrue(is_extra_script("scripts/csv/sample1.csv"))
+        self.assertFalse(is_extra_script("scripts/csv/main.csv"))
+
 
 if __name__ == "__main__":
     unittest.main()

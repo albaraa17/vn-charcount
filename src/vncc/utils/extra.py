@@ -24,6 +24,8 @@ _EXTRA_DIR_NAMES = frozenset(
         "unused",
         "credits",
         "gallery",
+        "sample",
+        "samples",
     }
 )
 
@@ -32,6 +34,8 @@ _EXTRA_EXACT_STEMS = frozenset(
         "debug",
         "test",
         "tests",
+        "sample",
+        "samples",
         "staff",
         "staffroll",
         "omake",
@@ -64,7 +68,7 @@ _EXTRA_EXACT_STEMS = frozenset(
 
 _TOKEN_PREFIX_RE = re.compile(
     r"^(?:"
-    r"debug|test|staff|staffroll|omake|trial|config|macro|macros|init|"
+    r"debug|test|sample|staff|staffroll|omake|trial|config|macro|macros|init|"
     r"credits|backup|unused|bak|sys|atogaki"
     r")(?:[_\-.\d].*)?$",
     re.IGNORECASE,
@@ -72,7 +76,7 @@ _TOKEN_PREFIX_RE = re.compile(
 
 _TOKEN_SUFFIX_RE = re.compile(
     r"^.*[_\-.\d](?:"
-    r"debug|test|staff|staffroll|omake|trial|config|macro|macros|init|"
+    r"debug|test|sample|staff|staffroll|omake|trial|config|macro|macros|init|"
     r"credits|backup|unused|bak|system|title|ending|atogaki"
     r")(?:\d*)?$",
     re.IGNORECASE,
