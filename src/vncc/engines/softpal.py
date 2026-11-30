@@ -82,12 +82,32 @@ def _unpack_softpal_pac(pac_path: Path, dest_dir: Path) -> int:
         return extracted
 
 
+_SYSTEM_SUBSTRINGS = (
+    "ボイス有効",
+    "ボイス無効",
+    "修飾子がありません",
+    "登録されていません",
+    "インデックスの数",
+    "最大数は",
+    "画面サイズより小さい",
+    "見切れている可能性",
+    "():",
+)
+_DIGIT_IKA_RE = re.compile(r"^\d+以下$")
+
+
 def _is_system_entry(s: str) -> bool:
-    if s in _FONT_NAMES:
+    if s in _FONT_NAMES or s == "オリジナル":
         return True
-    if s.startswith("\\") or any(ext in s.lower() for ext in (".txt", ".csv", ".dat", ".png", ".jpg", ".ogg", ".wav")):
+    if s.startswith(("**", "\\")):
         return True
-    if "%d" in s or "%s" in s or "%x" in s:
+    if any(ext in s.lower() for ext in (".txt", ".csv", ".dat", ".png", ".jpg", ".ogg", ".wav")):
+        return True
+    if any(fmt in s for fmt in ("%d", "%s", "%x", "%f", "%u", "%c")):
+        return True
+    if any(sub in s for sub in _SYSTEM_SUBSTRINGS):
+        return True
+    if _DIGIT_IKA_RE.match(s):
         return True
     if len(s) == 1 and "\u3041" <= s <= "\u3096":
         return True

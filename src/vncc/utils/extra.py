@@ -58,13 +58,14 @@ _EXTRA_EXACT_STEMS = frozenset(
         "replay",
         "tips",
         "glossary",
+        "atogaki",
     }
 )
 
 _TOKEN_PREFIX_RE = re.compile(
     r"^(?:"
     r"debug|test|staff|staffroll|omake|trial|config|macro|macros|init|"
-    r"credits|backup|unused|bak|sys"
+    r"credits|backup|unused|bak|sys|atogaki"
     r")(?:[_\-.\d].*)?$",
     re.IGNORECASE,
 )
@@ -72,10 +73,12 @@ _TOKEN_PREFIX_RE = re.compile(
 _TOKEN_SUFFIX_RE = re.compile(
     r"^.*[_\-.\d](?:"
     r"debug|test|staff|staffroll|omake|trial|config|macro|macros|init|"
-    r"credits|backup|unused|bak|system|title|ending"
+    r"credits|backup|unused|bak|system|title|ending|atogaki"
     r")(?:\d*)?$",
     re.IGNORECASE,
 )
+
+_JP_EXTRA_SUBSTRINGS = ("あとがき", "台本", "タグ付き")
 
 _SYSTEM_COMPOUND_RE = re.compile(
     r"^system(?:[_\-.](?:menu|init|config|msg|ui|save|load|voice|sound|font))?$",
@@ -111,5 +114,7 @@ def is_extra_script(rel_path: str) -> bool:
     if _SYSTEM_COMPOUND_RE.match(low_stem):
         return True
     if _TOKEN_PREFIX_RE.match(low_stem) or _TOKEN_SUFFIX_RE.match(low_stem):
+        return True
+    if any(sub in stem for sub in _JP_EXTRA_SUBSTRINGS):
         return True
     return False

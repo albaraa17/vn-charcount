@@ -191,7 +191,10 @@ class SiglusPlugin(EnginePlugin):
 
         angou_candidates: list[Path | None] = [None]
         angou_candidates.extend(ctx.find_by_name("暗号.dat"))
-        angou_candidates.extend(ctx.glob_rel("*siglusengine*.exe"))
+        # Prefer SiglusEngine.exe / SiglusEngine.exe.org before helper executables.
+        for p in sorted(ctx.glob_rel("*siglusengine*.exe*"), key=lambda x: x.name.lower()):
+            if p not in angou_candidates:
+                angou_candidates.append(p)
         for rel_exe in ctx.exe_files:
             if rel_exe.lower().endswith(".exe"):
                 p = ctx.root / rel_exe
@@ -222,8 +225,13 @@ class SiglusPlugin(EnginePlugin):
             last_err = (res.stderr or res.stdout or "").strip()
 
         if not extracted_ok:
+            extra_note = (
+                " Note: .gbk typically indicates a Chinese translation patch archive."
+                if scene_pck.suffix.lower() == ".gbk"
+                else ""
+            )
             raise ExtractionError(
-                f"siglus-ssu failed to extract {scene_pck.name}: {last_err or 'unknown error'}. "
+                f"siglus-ssu failed to extract {scene_pck.name}: {last_err or 'unknown error'}.{extra_note} "
                 "If this title uses a custom/packed key, extract manually and run with --from-extracted."
             )
 

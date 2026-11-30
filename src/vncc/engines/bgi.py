@@ -159,6 +159,29 @@ def _looks_like_headerless_bgi_script(payload: bytes) -> bool:
     return has_push and has_msg
 
 
+def _is_valid_bgi_string(data: bytes, target: int, code_start: int) -> bool:
+    """Validate that `target` points to a real NUL-terminated CP932 string in the pool."""
+    if not (code_start < target < len(data)):
+        return False
+    if data[target - 1] != 0:
+        return False
+    end = data.find(b"\x00", target)
+    if end == -1 or end == target or (end - target) > 4096:
+        return False
+    raw = data[target:end]
+    try:
+        s = raw.decode("cp932", errors="strict")
+    except UnicodeDecodeError:
+        return False
+    for ch in s:
+        if ord(ch) < 32 and ch not in "\t\r\n":
+            return False
+    if has_japanese(s) and not any(0x3040 <= ord(ch) <= 0x9FFF for ch in s):
+        # Reject halfwidth-katakana-only sequences decoded from binary bytecode.
+        return False
+    return True
+
+
 def _read_c_string(buf: bytes, offset: int) -> str:
     if offset < 0 or offset >= len(buf):
         return ""
@@ -285,7 +308,10 @@ def _parse_bgi_script(
         if op == _OP_PUSH_STR and pos + 8 <= len(data):
             rel_off = struct.unpack_from("<I", data, pos + 4)[0]
             target = code_start + rel_off
-            if pos + 8 <= target < len(data) and target < string_pool_start:
+            if (
+                pos + 8 <= target < string_pool_start
+                and _is_valid_bgi_string(data, target, code_start)
+            ):
                 string_pool_start = target
             pos += 8
             continue
@@ -300,7 +326,7 @@ def _parse_bgi_script(
         if op == _OP_PUSH_STR and pos + 8 <= string_pool_start:
             rel_off = struct.unpack_from("<I", data, pos + 4)[0]
             target = code_start + rel_off
-            if code_start <= target < len(data):
+            if _is_valid_bgi_string(data, target, code_start):
                 s = _read_c_string(data, target)
                 pushed_strings.append(s)
             pos += 8
@@ -361,8 +387,11 @@ def _parse_bgi_script(
         for chunk in raw_pool.split(b"\x00"):
             if not chunk:
                 continue
-            s = chunk.decode("cp932", errors="replace").strip()
-            if s and has_japanese(s):
+            try:
+                s = chunk.decode("cp932", errors="strict").strip()
+            except UnicodeDecodeError:
+                continue
+            if s and has_japanese(s) and any(0x3040 <= ord(ch) <= 0x9FFF for ch in s):
                 units.append(
                     ScriptUnit(source_file=rel, kind="narration", text=s, is_extra=extra)
                 )

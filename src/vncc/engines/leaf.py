@@ -65,7 +65,12 @@ def _decompress_leaf_lzss(blob: bytes) -> bytes:
     return bytes(out)
 
 
-def _unpack_kcap_scripts(pak_path: Path, dest_dir: Path) -> int:
+def _unpack_kcap_scripts(
+    pak_path: Path,
+    dest_dir: Path,
+    *,
+    seen_names: set[str] | None = None,
+) -> int:
     file_size = pak_path.stat().st_size
     if file_size < 16:
         raise ExtractionError(f"Truncated KCAP archive: {pak_path.name}")
@@ -88,6 +93,9 @@ def _unpack_kcap_scripts(pak_path: Path, dest_dir: Path) -> int:
             name = decode_bytes(raw_name.split(b"\x00", 1)[0]).replace("\\", "/").lstrip("/")
             if not name.lower().endswith(".txt"):
                 continue
+            base_key = Path(name).name.lower()
+            if seen_names is not None and base_key in seen_names:
+                continue
             if offset + size > file_size:
                 continue
             fh.seek(offset)
@@ -100,6 +108,8 @@ def _unpack_kcap_scripts(pak_path: Path, dest_dir: Path) -> int:
             out_path = dest_dir / Path(*safe_parts)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(payload)
+            if seen_names is not None:
+                seen_names.add(base_key)
             extracted += 1
         return extracted
 
@@ -150,15 +160,25 @@ class LeafPlugin(EnginePlugin):
     def extract(self, game_dir: Path, work_dir: Path) -> Path:
         ctx = ScanContext(game_dir)
         paks = sorted(ctx.find_by_ext(".pak"))
-        # Prefer script*.pak first
-        paks.sort(key=lambda p: (0 if "script" in p.name.lower() else 1, p.name.lower()))
+        # Process shallowest root script.pak before nested chapter packs (e.g. IC/script.pak)
+        # so duplicated scripts in IC/script.pak are skipped.
+        paks.sort(
+            key=lambda p: (
+                len(p.relative_to(ctx.root).parts),
+                0 if "script" in p.name.lower() else 1,
+                p.name.lower(),
+            )
+        )
 
         extracted_total = 0
+        seen_names: set[str] = set()
         for pak in paks:
             if ctx.peek_magic(pak, 4) != _KCAP_MAGIC:
                 continue
             rel_parent = pak.relative_to(ctx.root).parent
-            extracted_total += _unpack_kcap_scripts(pak, work_dir / rel_parent)
+            extracted_total += _unpack_kcap_scripts(
+                pak, work_dir / rel_parent, seen_names=seen_names
+            )
 
         if extracted_total == 0:
             raise ExtractionError(f"No scenario .txt files extracted from KCAP archives in {game_dir}.")
