@@ -27,8 +27,13 @@ def load_builtin_engines() -> None:
 
     from vncc.engines.artemis import ArtemisPlugin
     from vncc.engines.bgi import BgiPlugin
+    from vncc.engines.catsystem2 import CatSystem2Plugin
     from vncc.engines.kirikiri_kag import KirikiriKagPlugin
     from vncc.engines.kirikiri_psb import KirikiriPsbPlugin
+    from vncc.engines.lucasystem import LucaSystemPlugin
+    from vncc.engines.nscripter import NScripterPlugin
+    from vncc.engines.qlie import QliePlugin
+    from vncc.engines.renpy import RenPyPlugin
     from vncc.engines.siglus import SiglusPlugin
     from vncc.engines.tyrano import TyranoPlugin
     from vncc.engines.unity import UnityPlugin
@@ -45,6 +50,11 @@ def load_builtin_engines() -> None:
         BgiPlugin(),
         WillPlusPlugin(),
         YurisPlugin(),
+        RenPyPlugin(),
+        CatSystem2Plugin(),
+        NScripterPlugin(),
+        LucaSystemPlugin(),
+        QliePlugin(),
     ):
         register_engine(plugin)
 
