@@ -97,10 +97,10 @@ class KirikiriKagPlugin(EnginePlugin):
             shutil.copy2(ks, dst)
             extracted_total += 1
 
-        if extracted_total == 0:
+        if extracted_total == 0 or encrypted_total > extracted_total:
             if encrypted_total > 0:
                 raise ExtractionError(
-                    "XP3 archive entries are encrypted (cxdec/custom protection). "
+                    f"XP3 archive scripts are encrypted ({encrypted_total} encrypted vs {extracted_total} readable; cxdec/custom protection). "
                     "Unpack scripts with KrkrExtract or GARbro and pass --from-extracted."
                 )
             raise ExtractionError(f"No .ks scripts extracted from {game_dir}.")

@@ -96,15 +96,19 @@ class SiglusPlugin(EnginePlugin):
     display_name = "SiglusEngine"
 
     def detect(self, ctx: ScanContext) -> DetectResult | None:
-        scene_pcks = ctx.find_by_name("Scene.pck")
-        if not scene_pcks:
-            return None
-
+        scene_pcks = ctx.find_by_name("Scene.pck") or ctx.glob_rel("*scene*.pck")
         has_gameexe = ctx.has_name("Gameexe.dat")
         has_angou = ctx.has_name("暗号.dat")
         siglus_exes = ctx.glob_rel("*siglusengine*.exe")
-        warnings: list[str] = []
+        has_scene_gbk = ctx.has_name("Scene.gbk")
+        has_siglus_assets = bool(
+            ctx.find_by_ext(".g00") or ctx.find_by_ext(".gan") or ctx.find_by_ext(".dbs")
+        )
 
+        if not scene_pcks and not (has_gameexe and (siglus_exes or has_siglus_assets or has_scene_gbk)):
+            return None
+
+        warnings: list[str] = []
         if not has_angou:
             packers = ctx.find_pe_markers(
                 [b"UPX", b"Themida", b"VMProtect", b"AlphaROM"]
@@ -116,20 +120,32 @@ class SiglusPlugin(EnginePlugin):
                     "automatic key extraction may fail (unpack manually and use --from-extracted)."
                 )
 
-        if has_gameexe or has_angou or siglus_exes:
+        if scene_pcks:
+            if has_gameexe or has_angou or siglus_exes:
+                return DetectResult(
+                    engine_id=self.engine_id,
+                    display_name=self.display_name,
+                    confidence=0.98,
+                    reason="Found Scene.pck with Gameexe.dat / SiglusEngine executable",
+                    warnings=warnings,
+                )
             return DetectResult(
                 engine_id=self.engine_id,
                 display_name=self.display_name,
-                confidence=0.98,
-                reason="Found Scene.pck with Gameexe.dat / SiglusEngine executable",
+                confidence=0.85,
+                reason=f"Found {scene_pcks[0].name}",
                 warnings=warnings,
             )
 
+        if has_scene_gbk:
+            warnings.append("Found Scene.gbk (patched/non-standard Siglus scene package) instead of Scene.pck.")
+        else:
+            warnings.append("SiglusEngine files detected (Gameexe.dat / .g00 / .dbs), but no Scene.pck was found.")
         return DetectResult(
             engine_id=self.engine_id,
             display_name=self.display_name,
-            confidence=0.85,
-            reason="Found Scene.pck",
+            confidence=0.92,
+            reason="Found Gameexe.dat with SiglusEngine runtime/assets",
             warnings=warnings,
         )
 
@@ -162,9 +178,15 @@ class SiglusPlugin(EnginePlugin):
             )
 
         ctx = ScanContext(game_dir)
-        pcks = ctx.find_by_name("Scene.pck")
+        pcks = (
+            ctx.find_by_name("Scene.pck")
+            or ctx.glob_rel("*scene*.pck")
+            or ctx.find_by_name("Scene.gbk")
+        )
         if not pcks:
-            raise ExtractionError(f"No Scene.pck found in {game_dir}.")
+            raise ExtractionError(
+                f"No Scene.pck found in {game_dir}. If scene scripts are in an external patch/format, extract manually and pass --from-extracted."
+            )
         scene_pck = pcks[0]
 
         angou_candidates: list[Path | None] = [None]

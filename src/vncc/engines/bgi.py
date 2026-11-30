@@ -1,4 +1,4 @@
-"""BGI / Ethornell plugin (.arc PackFile/BURIKO ARC20 unpacker + bytecode parser)."""
+"""BGI / Ethornell plugin (.arc PackFile/BURIKO ARC20 + DSC 1.00 + bytecode parser)."""
 
 from __future__ import annotations
 
@@ -14,12 +14,149 @@ from vncc.utils.scan import ScanContext
 
 _ARC_V1_MAGIC = b"PackFile    "
 _ARC_V2_MAGIC = b"BURIKO ARC20"
+_DSC_MAGIC = b"DSC FORMAT 1.00\x00"
 _SCRIPT_MAGIC = b"BurikoCompiledScriptVer1.00"
 _SKIP_EXTS = (".ogg", ".wav", ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".ttf", ".otf")
+_NON_SCRIPT_MAGICS = (
+    b"CompressedBG",
+    b"BM",
+    b"\x89PNG",
+    b"OggS",
+    b"RIFF",
+    b"\xff\xd8\xff",
+)
 
 _OP_PUSH_STR = 0x00000003
 _OP_MSG_SHOW = 0x00000140
 _OP_CHOICE = 0x00000142
+
+
+def _bgi_update_key(key: int) -> tuple[int, int]:
+    v0 = (20021 * (key & 0xFFFF)) & 0xFFFFFFFF
+    v1 = (20021 * ((key >> 16) & 0xFFFF) + 346 * (key & 0xFFFF) + (v0 >> 16)) & 0xFFFFFFFF
+    new_key = ((((v1 & 0xFFFF) << 16) | (v0 & 0xFFFF)) + 1) & 0xFFFFFFFF
+    return (new_key >> 16) & 0x7FFF, new_key
+
+
+def _decompress_bgi_dsc(data: bytes, *, max_out: int | None = None) -> bytes:
+    """Decompress a BGI `DSC FORMAT 1.00\\0` Huffman + LZ77 payload."""
+    if len(data) < 544 or data[:16] != _DSC_MAGIC:
+        raise ExtractionError("Invalid BGI DSC header")
+
+    key, uncomp_size, dec_count, _resv = struct.unpack_from("<IIII", data, 16)
+    if uncomp_size == 0:
+        return b""
+    if uncomp_size > 64 * 1024 * 1024:
+        raise ExtractionError("BGI DSC uncompressed size out of bounds")
+    target_limit = min(uncomp_size, max_out) if max_out is not None else uncomp_size
+
+    syms_by_len: list[tuple[int, int]] = []
+    for sym in range(512):
+        val, key = _bgi_update_key(key)
+        bit_len = (data[32 + sym] - (val & 0xFF)) & 0xFF
+        if bit_len > 0:
+            syms_by_len.append((bit_len, sym))
+
+    if not syms_by_len:
+        raise ExtractionError("Empty BGI DSC Huffman table")
+
+    syms_by_len.sort()
+    max_len = syms_by_len[-1][0]
+    if max_len > 32:
+        raise ExtractionError("Corrupt BGI DSC Huffman bit length")
+
+    root: list[object] = [None, None]
+    level: list[list[object]] = [root]
+    by_depth: dict[int, list[int]] = {}
+    for bl, sym in syms_by_len:
+        by_depth.setdefault(bl, []).append(sym)
+
+    for depth in range(1, max_len + 1):
+        slots: list[tuple[list[object], int]] = []
+        for node in level:
+            slots.append((node, 0))
+            slots.append((node, 1))
+        leaves = by_depth.get(depth, ())
+        if len(leaves) > len(slots):
+            raise ExtractionError("Corrupt BGI DSC canonical Huffman tree")
+        for idx, sym in enumerate(leaves):
+            parent, branch = slots[idx]
+            parent[branch] = sym
+        next_level: list[list[object]] = []
+        for parent, branch in slots[len(leaves) :]:
+            child: list[object] = [None, None]
+            parent[branch] = child
+            next_level.append(child)
+        level = next_level
+        if not level:
+            break
+
+    src = data
+    src_pos = 544
+    src_len = len(src)
+    bit_buf = 0
+    bit_cnt = 0
+
+    def _read_bits(n: int) -> int:
+        nonlocal src_pos, bit_buf, bit_cnt
+        while bit_cnt < n:
+            b = src[src_pos] if src_pos < src_len else 0
+            src_pos += 1
+            bit_buf = (bit_buf << 8) | b
+            bit_cnt += 8
+        bit_cnt -= n
+        val = (bit_buf >> bit_cnt) & ((1 << n) - 1)
+        bit_buf &= (1 << bit_cnt) - 1
+        return val
+
+    out = bytearray()
+    for _ in range(dec_count):
+        node: object = root
+        while isinstance(node, list):
+            if bit_cnt == 0:
+                b = src[src_pos] if src_pos < src_len else 0
+                src_pos += 1
+                bit_buf = b
+                bit_cnt = 8
+            bit_cnt -= 1
+            bit = (bit_buf >> bit_cnt) & 1
+            bit_buf &= (1 << bit_cnt) - 1
+            node = node[bit]
+            if node is None:
+                raise ExtractionError("Corrupt BGI DSC bitstream")
+        sym = int(node)
+        if sym < 256:
+            out.append(sym)
+        else:
+            length = (sym & 0xFF) + 2
+            dist = _read_bits(12) + 2
+            for _ in range(length):
+                out.append(out[len(out) - dist] if dist <= len(out) else 0)
+        if len(out) >= target_limit:
+            break
+
+    return bytes(out[:target_limit])
+
+
+def _looks_like_headerless_bgi_script(payload: bytes) -> bool:
+    if len(payload) < 16 or payload.startswith(_NON_SCRIPT_MAGICS):
+        return False
+    has_push = False
+    has_msg = False
+    limit = min(len(payload) - 3, 65536)
+    pos = 0
+    while pos < limit:
+        op = struct.unpack_from("<I", payload, pos)[0]
+        if op == _OP_PUSH_STR and pos + 8 <= len(payload):
+            off = struct.unpack_from("<I", payload, pos + 4)[0]
+            if pos + 8 <= off < len(payload):
+                has_push = True
+            pos += 8
+            continue
+        if op in (_OP_MSG_SHOW, _OP_CHOICE):
+            has_msg = True
+        pos += 4
+    return has_push and has_msg
 
 
 def _read_c_string(buf: bytes, offset: int) -> str:
@@ -32,53 +169,84 @@ def _read_c_string(buf: bytes, offset: int) -> str:
 
 
 def _unpack_bgi_arc(arc_path: Path, dest_dir: Path) -> int:
-    data = arc_path.read_bytes()
-    if len(data) < 16:
+    file_size = arc_path.stat().st_size
+    if file_size < 16:
         raise ExtractionError(f"Truncated BGI archive: {arc_path.name}")
 
-    magic = data[:12]
-    if magic == _ARC_V1_MAGIC:
-        entry_size = 32
-        name_len = 16
-    elif magic == _ARC_V2_MAGIC:
-        entry_size = 128
-        name_len = 96
-    else:
-        raise ExtractionError(
-            f"Unsupported BGI archive header {magic!r} in {arc_path.name}; "
-            "unpack manually with GARbro and pass --from-extracted."
-        )
+    with arc_path.open("rb") as fh:
+        hdr = fh.read(16)
+        magic = hdr[:12]
+        if magic == _ARC_V1_MAGIC:
+            entry_size = 32
+            name_len = 16
+        elif magic == _ARC_V2_MAGIC:
+            entry_size = 128
+            name_len = 96
+        else:
+            raise ExtractionError(
+                f"Unsupported BGI archive header {magic!r} in {arc_path.name}; "
+                "unpack manually with GARbro and pass --from-extracted."
+            )
 
-    try:
-        count = struct.unpack_from("<I", data, 12)[0]
-        table_end = 16 + count * entry_size
-        if table_end > len(data):
-            raise ExtractionError(f"Corrupt BGI entry table in {arc_path.name}")
+        try:
+            count = struct.unpack_from("<I", hdr, 12)[0]
+            table_end = 16 + count * entry_size
+            if count > 200_000 or table_end > file_size:
+                raise ExtractionError(f"Corrupt BGI entry table in {arc_path.name}")
 
-        extracted = 0
-        for i in range(count):
-            pos = 16 + i * entry_size
-            raw_name = data[pos : pos + name_len].split(b"\x00", 1)[0]
-            name = decode_bytes(raw_name).replace("\\", "/").lstrip("/")
-            if not name or name.lower().endswith(_SKIP_EXTS):
-                continue
-            rel_offset, size = struct.unpack_from("<II", data, pos + name_len)
-            abs_offset = table_end + rel_offset
-            if abs_offset + size > len(data):
-                continue
-            payload = data[abs_offset : abs_offset + size]
-            if not payload.startswith(_SCRIPT_MAGIC):
-                continue
-            safe_parts = [p for p in name.split("/") if p and p not in (".", "..")]
-            if not safe_parts:
-                continue
-            out_path = dest_dir / Path(*safe_parts)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(payload)
-            extracted += 1
-        return extracted
-    except struct.error as exc:
-        raise ExtractionError(f"Failed parsing BGI archive {arc_path.name}: {exc}") from exc
+            table_bytes = fh.read(count * entry_size)
+            extracted = 0
+            for i in range(count):
+                pos = i * entry_size
+                raw_name = table_bytes[pos : pos + name_len].split(b"\x00", 1)[0]
+                name = decode_bytes(raw_name).replace("\\", "/").lstrip("/")
+                if not name or name.lower().endswith(_SKIP_EXTS):
+                    continue
+                rel_offset, size = struct.unpack_from("<II", table_bytes, pos + name_len)
+                abs_offset = table_end + rel_offset
+                if size < 32 or abs_offset + size > file_size:
+                    continue
+
+                fh.seek(abs_offset)
+                head = fh.read(min(size, 32))
+                if head.startswith(_NON_SCRIPT_MAGICS):
+                    continue
+                if head.startswith(b"bw\x00") or (len(head) >= 8 and head[4:8] == b"bw  "):
+                    continue
+
+                if head.startswith(_SCRIPT_MAGIC):
+                    payload = head + fh.read(size - len(head))
+                elif head.startswith(_DSC_MAGIC):
+                    if size > 4 * 1024 * 1024:
+                        continue
+                    raw_dsc = head + fh.read(size - len(head))
+                    try:
+                        probe = _decompress_bgi_dsc(raw_dsc, max_out=64)
+                    except ExtractionError:
+                        continue
+                    if not probe.startswith(_SCRIPT_MAGIC):
+                        continue
+                    try:
+                        payload = _decompress_bgi_dsc(raw_dsc)
+                    except ExtractionError:
+                        continue
+                else:
+                    if size > 4 * 1024 * 1024:
+                        continue
+                    payload = head + fh.read(size - len(head))
+                    if not _looks_like_headerless_bgi_script(payload):
+                        continue
+
+                safe_parts = [p for p in name.split("/") if p and p not in (".", "..")]
+                if not safe_parts:
+                    continue
+                out_path = dest_dir / Path(*safe_parts)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(payload)
+                extracted += 1
+            return extracted
+        except struct.error as exc:
+            raise ExtractionError(f"Failed parsing BGI archive {arc_path.name}: {exc}") from exc
 
 
 def _parse_bgi_script(
@@ -88,12 +256,26 @@ def _parse_bgi_script(
     skipped: list[SkippedUnit],
     warnings: list[str],
 ) -> None:
-    if not data.startswith(_SCRIPT_MAGIC) or len(data) < 32:
+    if data.startswith(_DSC_MAGIC):
+        try:
+            data = _decompress_bgi_dsc(data)
+        except ExtractionError as exc:
+            warnings.append(f"{rel}: {exc}")
+            return
+
+    if data.startswith(_SCRIPT_MAGIC):
+        if len(data) < 32:
+            return
+        header_extra = struct.unpack_from("<I", data, 28)[0]
+        code_start = (
+            28 + header_extra if header_extra >= 4 and 28 + header_extra < len(data) else 32
+        )
+    elif _looks_like_headerless_bgi_script(data):
+        code_start = 0
+    else:
         return
 
     extra = is_extra_script(rel)
-    header_extra = struct.unpack_from("<I", data, 28)[0]
-    code_start = 28 + header_extra if header_extra >= 4 and 28 + header_extra < len(data) else 32
 
     # First locate string pool boundary from valid push_str targets.
     string_pool_start = len(data)
@@ -156,7 +338,6 @@ def _parse_bgi_script(
                     )
             pushed_strings.clear()
         elif len(pushed_strings) > 8:
-            # Flush old unconsumed string arguments cleanly.
             for old in pushed_strings[:-4]:
                 if old and has_japanese(old):
                     skipped.append(
@@ -172,7 +353,6 @@ def _parse_bgi_script(
                 SkippedUnit(source_file=rel, text=leftover, reason="bgi_non_dialogue")
             )
 
-    # Fallback if an unusual BGI version doesn't use 0x140/0x142 opcodes.
     if not found_display_op and string_pool_start < len(data):
         warnings.append(
             f"{rel}: no standard BGI display opcodes found; falling back to string pool scan."
@@ -224,9 +404,9 @@ class BgiPlugin(EnginePlugin):
         for p in sorted(script_dir.rglob("*"))[:40]:
             if p.is_file() and p.suffix.lower() not in _SKIP_EXTS:
                 try:
-                    with p.open("rb") as fh:
-                        if fh.read(len(_SCRIPT_MAGIC)) == _SCRIPT_MAGIC:
-                            return True
+                    head = p.read_bytes()[:64]
+                    if head.startswith((_SCRIPT_MAGIC, _DSC_MAGIC)):
+                        return True
                 except OSError:
                     continue
         return False
@@ -259,14 +439,16 @@ class BgiPlugin(EnginePlugin):
             if not p.is_file() or p.suffix.lower() in _SKIP_EXTS:
                 continue
             try:
-                with p.open("rb") as fh:
-                    if fh.read(len(_SCRIPT_MAGIC)) == _SCRIPT_MAGIC:
-                        script_files.append(p)
+                head = p.read_bytes()[:32]
+                if head.startswith((_SCRIPT_MAGIC, _DSC_MAGIC)):
+                    script_files.append(p)
+                elif _looks_like_headerless_bgi_script(p.read_bytes()):
+                    script_files.append(p)
             except OSError:
                 continue
 
         if not script_files:
-            return ParseResult(warnings=[f"No BurikoCompiledScriptVer1.00 files found in {script_dir}"])
+            return ParseResult(warnings=[f"No BGI script files found in {script_dir}"])
 
         for p in script_files:
             rel = p.relative_to(script_dir).as_posix()

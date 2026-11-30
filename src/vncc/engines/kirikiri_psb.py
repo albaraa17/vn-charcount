@@ -213,26 +213,49 @@ class KirikiriPsbPlugin(EnginePlugin):
     display_name = "Kirikiri (PSB / FreeMote .scn)"
 
     def detect(self, ctx: ScanContext) -> DetectResult | None:
-        xp3s = ctx.find_by_ext(".xp3")
+        xp3s = sort_xp3_archives(ctx.find_by_ext(".xp3"))
         has_krkr_pe = bool(ctx.find_pe_markers([b"TVP(KIRIKIRI)", b"Kirikiri"]))
         if not xp3s and not has_krkr_pe:
             return None
 
         has_emote_dll = ctx.has_name("emotedriver.dll") or ctx.has_name("motionplayer.dll")
         has_loose_scn = bool(ctx.find_by_ext(".scn"))
-        has_xp3_scn = any(
-            name.lower().endswith(".scn")
-            for xp3 in xp3s[:6]
-            for name in xp3_list_names(xp3)
-        )
 
-        if has_emote_dll or has_loose_scn or has_xp3_scn:
+        readable_xp3_count = 0
+        has_xp3_scn = False
+        has_xp3_ks = False
+        for xp3 in xp3s[:8]:
+            names = xp3_list_names(xp3)
+            if not names:
+                continue
+            readable_xp3_count += 1
+            for name in names:
+                low_n = name.lower()
+                if low_n.endswith(".scn"):
+                    has_xp3_scn = True
+                elif low_n.endswith(".ks"):
+                    has_xp3_ks = True
+
+        if has_loose_scn or has_xp3_scn:
             warnings = find_kirikiri_warnings(ctx)
             return DetectResult(
                 engine_id=self.engine_id,
                 display_name=self.display_name,
                 confidence=0.95,
                 reason="Found Kirikiri + Emote/PSB (.scn) indicators",
+                warnings=warnings,
+            )
+
+        if readable_xp3_count > 0 and has_xp3_ks and not has_xp3_scn:
+            return None
+
+        if has_emote_dll and readable_xp3_count == 0:
+            warnings = find_kirikiri_warnings(ctx)
+            return DetectResult(
+                engine_id=self.engine_id,
+                display_name=self.display_name,
+                confidence=0.92,
+                reason="Found Kirikiri + Emote/motionplayer DLL (encrypted XP3)",
                 warnings=warnings,
             )
         return None

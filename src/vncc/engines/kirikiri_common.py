@@ -206,6 +206,8 @@ def extract_xp3_scripts(
             low = entry.name.lower()
             if not low.endswith(extensions):
                 continue
+            if "$$$" in entry.name or len(Path(entry.name).name) > 180:
+                continue
 
             safe_parts = [p for p in entry.name.split("/") if p and p not in (".", "..")]
             if not safe_parts:

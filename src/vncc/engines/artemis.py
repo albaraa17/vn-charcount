@@ -270,17 +270,32 @@ def _xor_bytes(data: bytes, key: bytes) -> bytes:
     return bytes(out)
 
 
+def _is_standalone_pfs(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(3) in (b"pf6", b"pf8")
+    except OSError:
+        return False
+
+
+def _pfs_overlay_sort_key(path: Path) -> tuple[str, str, int, int]:
+    low = path.name.lower()
+    m = re.match(r"^(.*\.pfs)\.(\d{3})$", low)
+    if m:
+        return (str(path.parent).lower(), m.group(1), 1, int(m.group(2)))
+    return (str(path.parent).lower(), low, 0, -1)
+
+
 def _unpack_pfs_archive(pfs_path: Path, dest_dir: Path) -> int:
-    """Unpack PF6/PF8 .pfs archive (including optional .pfs.000/.001 multi-volume parts)."""
+    """Unpack PF6/PF8 .pfs archive (including raw byte-split continuation volumes)."""
     volumes = [pfs_path]
-    # Check for sequential volumes (.pfs.000, .pfs.001, ...) or (.pfs.001 when main is .pfs.000).
     base_name = pfs_path.name
     if re.search(r"\.\d{3}$", base_name):
         stem_part, idx_str = base_name.rsplit(".", 1)
         idx = int(idx_str) + 1
         while True:
             nxt = pfs_path.with_name(f"{stem_part}.{idx:03d}")
-            if not nxt.is_file():
+            if not nxt.is_file() or _is_standalone_pfs(nxt):
                 break
             volumes.append(nxt)
             idx += 1
@@ -288,7 +303,7 @@ def _unpack_pfs_archive(pfs_path: Path, dest_dir: Path) -> int:
         idx = 0
         while True:
             nxt = pfs_path.with_name(f"{base_name}.{idx:03d}")
-            if not nxt.is_file():
+            if not nxt.is_file() or _is_standalone_pfs(nxt):
                 break
             volumes.append(nxt)
             idx += 1
@@ -409,11 +424,10 @@ class ArtemisPlugin(EnginePlugin):
         archives = [
             ctx.root / rel
             for rel in ctx.rel_files
-            if rel.lower().endswith(".pfs") or rel.lower().endswith(".pfs.000")
+            if re.search(r"\.pfs(?:\.\d{3})?$", rel, re.IGNORECASE)
         ]
-        # Prefer .pfs.000 if both foo.pfs.000 and foo.pfs don't duplicate, or process all unique stems.
         extracted_total = 0
-        for arc in sorted(archives):
+        for arc in sorted(archives, key=_pfs_overlay_sort_key):
             magic = ctx.peek_magic(arc, 4)[:3]
             if magic in (b"pf6", b"pf8"):
                 extracted_total += _unpack_pfs_archive(arc, work_dir)
@@ -463,8 +477,62 @@ class ArtemisPlugin(EnginePlugin):
         units: list[ScriptUnit],
         skipped: list[SkippedUnit],
     ) -> None:
-        # Blocks live in kv (block_00000 = {...}) or items.
-        blocks: list[Any] = list(ast_tbl.items) + list(ast_tbl.kv.values())
+        # Artemis v1 stores dialogue entries in top-level ast.text = { [1]={...}, ... }.
+        top_text = ast_tbl.kv.get("text")
+        if isinstance(top_text, _LuaTable):
+            int_entries = [
+                v
+                for k, v in sorted(
+                    ((k, v) for k, v in top_text.kv.items() if isinstance(k, int)),
+                    key=lambda kv: kv[0],
+                )
+            ]
+            other_entries = [
+                v for k, v in top_text.kv.items() if not isinstance(k, int)
+            ]
+            for entry in int_entries + other_entries + list(top_text.items):
+                if not isinstance(entry, _LuaTable):
+                    continue
+                outer_spk = self._extract_speaker_name(entry.kv.get("name"))
+                if outer_spk:
+                    units.append(
+                        ScriptUnit(
+                            source_file=rel,
+                            kind="speaker",
+                            text=outer_spk,
+                            speaker=outer_spk,
+                            is_extra=extra,
+                        )
+                    )
+                if "ja" in entry.kv:
+                    self._extract_text_branch(
+                        entry.kv["ja"],
+                        rel,
+                        extra,
+                        units,
+                        skipped,
+                        inherited_speaker=outer_spk,
+                    )
+                    for lang_key, branch in entry.kv.items():
+                        if isinstance(lang_key, str) and lang_key.lower() in _NON_JA_LANGS:
+                            self._log_non_ja_branch(branch, rel, lang_key.lower(), skipped)
+                elif entry.items:
+                    self._extract_text_branch(
+                        entry,
+                        rel,
+                        extra,
+                        units,
+                        skipped,
+                        inherited_speaker=outer_spk,
+                    )
+                sel_val = entry.kv.get("select")
+                if isinstance(sel_val, _LuaTable):
+                    self._extract_select(sel_val, rel, extra, units)
+
+        # Artemis v2 blocks live in kv (block_00000 = {...}) or items.
+        blocks: list[Any] = list(ast_tbl.items) + [
+            v for k, v in ast_tbl.kv.items() if k != "text"
+        ]
         for block in blocks:
             if not isinstance(block, _LuaTable):
                 continue
@@ -494,6 +562,8 @@ class ArtemisPlugin(EnginePlugin):
         extra: bool,
         units: list[ScriptUnit],
         skipped: list[SkippedUnit],
+        *,
+        inherited_speaker: str | None = None,
     ) -> None:
         if not isinstance(branch, _LuaTable):
             return
@@ -503,17 +573,18 @@ class ArtemisPlugin(EnginePlugin):
         for entry in entries:
             if not isinstance(entry, _LuaTable):
                 continue
-            speaker = self._extract_speaker_name(entry.kv.get("name"))
-            if speaker:
+            own_speaker = self._extract_speaker_name(entry.kv.get("name"))
+            if own_speaker:
                 units.append(
                     ScriptUnit(
                         source_file=rel,
                         kind="speaker",
-                        text=speaker,
-                        speaker=speaker,
+                        text=own_speaker,
+                        speaker=own_speaker,
                         is_extra=extra,
                     )
                 )
+            speaker = own_speaker or inherited_speaker
 
             buf: list[str] = []
             self._collect_inline_text(entry, buf, rel, skipped)
