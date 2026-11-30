@@ -26,10 +26,14 @@ def load_builtin_engines() -> None:
     _BUILTINS_LOADED = True
 
     from vncc.engines.artemis import ArtemisPlugin
+    from vncc.engines.bgi import BgiPlugin
     from vncc.engines.kirikiri_kag import KirikiriKagPlugin
     from vncc.engines.kirikiri_psb import KirikiriPsbPlugin
     from vncc.engines.siglus import SiglusPlugin
     from vncc.engines.tyrano import TyranoPlugin
+    from vncc.engines.unity import UnityPlugin
+    from vncc.engines.willplus import WillPlusPlugin
+    from vncc.engines.yuris import YurisPlugin
 
     for plugin in (
         SiglusPlugin(),
@@ -37,6 +41,10 @@ def load_builtin_engines() -> None:
         TyranoPlugin(),
         KirikiriPsbPlugin(),
         KirikiriKagPlugin(),
+        UnityPlugin(),
+        BgiPlugin(),
+        WillPlusPlugin(),
+        YurisPlugin(),
     ):
         register_engine(plugin)
 
