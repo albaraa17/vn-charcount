@@ -102,7 +102,7 @@ def doctor() -> None:
     table.add_column("Status")
     table.add_column("Location / Note")
 
-    for pkg in ("pefile", "UnityPy", "siglus_ssu"):
+    for pkg in ("pefile", "UnityPy", "siglus_ssu", "PySide6"):
         spec = importlib.util.find_spec(pkg)
         status = "[green]installed[/green]" if spec else "[yellow]not installed (optional)[/yellow]"
         location = spec.origin if spec and spec.origin else ""
@@ -278,3 +278,24 @@ def count(
             encoding="utf-8",
         )
         console.print(f"[green]Wrote JSON report:[/green] {json_out}")
+
+
+@app.command()
+def gui(
+    paths: Optional[list[Path]] = typer.Argument(
+        None,
+        help="Optional VN folder(s) to open and count immediately.",
+    ),
+) -> None:
+    """Launch the PySide6 desktop GUI."""
+    _ensure_utf8_stdio()
+    console = Console()
+    if importlib.util.find_spec("PySide6") is None:
+        console.print(
+            '[red]Error:[/red] PySide6 is not installed. Run `pip install -e ".[gui]"` to enable the GUI.'
+        )
+        raise typer.Exit(code=1)
+
+    from vncc.gui import main as gui_main
+
+    raise typer.Exit(code=gui_main(paths or []))

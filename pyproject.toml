@@ -17,10 +17,14 @@ dependencies = [
 pe = ["pefile"]
 unity = ["UnityPy"]
 siglus = ["siglus-ssu"]
+gui = ["PySide6>=6.8"]
 dev = ["pytest"]
 
 [project.scripts]
 vncc = "vncc.cli:app"
+
+[project.gui-scripts]
+vncc-gui = "vncc.gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
