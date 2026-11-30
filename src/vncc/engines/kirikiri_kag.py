@@ -45,8 +45,7 @@ class KirikiriKagPlugin(EnginePlugin):
 
     def detect(self, ctx: ScanContext) -> DetectResult | None:
         xp3s = ctx.find_by_ext(".xp3")
-        has_krkr_pe = bool(ctx.find_pe_markers([b"TVP(KIRIKIRI)", b"Kirikiri"]))
-        if not xp3s and not has_krkr_pe:
+        if not xp3s and not ctx.find_pe_markers([b"TVP(KIRIKIRI)", b"Kirikiri"]):
             return None
 
         warnings = find_kirikiri_warnings(ctx)

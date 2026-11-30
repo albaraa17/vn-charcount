@@ -26,21 +26,13 @@ _TAG_STRIP_RE = re.compile(r"<[^>\r\n]+>")
 
 
 def _xor4(data: bytes, key: bytes) -> bytes:
-    if key == b"\x00\x00\x00\x00" or len(key) != 4:
+    if key == b"\x00\x00\x00\x00" or len(key) != 4 or not data:
         return data
-    out = bytearray(data)
-    k0, k1, k2, k3 = key[0], key[1], key[2], key[3]
-    for i in range(len(out)):
-        m = i & 3
-        if m == 0:
-            out[i] ^= k0
-        elif m == 1:
-            out[i] ^= k1
-        elif m == 2:
-            out[i] ^= k2
-        else:
-            out[i] ^= k3
-    return bytes(out)
+    n = len(data)
+    full_key = (key * ((n // 4) + 1))[:n]
+    return (int.from_bytes(data, "little") ^ int.from_bytes(full_key, "little")).to_bytes(
+        n, "little"
+    )
 
 
 def _unpack_ypf(ypf_path: Path, dest_dir: Path) -> int:
@@ -322,17 +314,14 @@ def _parse_ystb_bytes(
         cmd_dec = _xor4(cmd_sec, key)
         arg_dec = _xor4(arg_sec, key)
         arg_count_total = len(arg_dec) // 12
-        arg_structs = [
-            struct.unpack_from("<HHII", arg_dec, i * 12) for i in range(arg_count_total)
-        ]
+        arg_structs = list(struct.iter_unpack("<HHII", arg_dec[: arg_count_total * 12]))
         has_arg_table = any(
             atype <= 16 and rlen >= 2 and roff + rlen <= len(res_dec)
             for _aid, atype, rlen, roff in arg_structs
         )
         if has_arg_table:
             arg_idx = 0
-            for ci in range(cmd_cnt):
-                _op, argc, _unk = struct.unpack_from("<BBH", cmd_dec, ci * 4)
+            for _op, argc, _unk in struct.iter_unpack("<BBH", cmd_dec[: cmd_cnt * 4]):
                 for _ai in range(argc):
                     if arg_idx >= arg_count_total:
                         break

@@ -14,6 +14,15 @@ from vncc.utils.scan import ScanContext
 
 _XP3_MAGIC = b"XP3\r\n \n\x1a\x8b\x67\x01"
 _PATCH_NUM_RE = re.compile(r"^patch\d*\.xp3$", re.IGNORECASE)
+_MEDIA_XP3_RE = re.compile(
+    r"^(?:voice\d*|bgm\d*|se\d*|bgimage\d*|evimage\d*|fgimage\d*|movie\d*|video\d*|sound\d*|cg\d*)(?:[_\-.\d].*)?$",
+    re.IGNORECASE,
+)
+
+
+def is_media_xp3(xp3_path: Path) -> bool:
+    """Return True if an XP3 archive filename clearly indicates audio/video/CG assets."""
+    return bool(_MEDIA_XP3_RE.match(xp3_path.stem))
 
 
 @dataclass(slots=True)
@@ -33,7 +42,7 @@ class Xp3Entry:
     segments: list[Xp3Segment]
 
 
-def _read_xp3_entries(xp3_path: Path) -> list[Xp3Entry]:
+def _read_xp3_entries(xp3_path: Path, *, need_segments: bool = True) -> list[Xp3Entry]:
     """Parse an XP3 archive index table without decompressing file payloads."""
     try:
         with xp3_path.open("rb") as fh:
@@ -115,7 +124,7 @@ def _read_xp3_entries(xp3_path: Path) -> list[Xp3Entry]:
                     )
                     raw_name = sub_data[22 : 22 + name_len * 2]
                     name = raw_name.decode("utf-16-le", errors="replace").replace("\\", "/")
-                elif sub_id == b"segm":
+                elif need_segments and sub_id == b"segm":
                     for off in range(0, len(sub_data) - 27, 28):
                         s_flags, start, s_orig, s_arch = struct.unpack_from(
                             "<IQQQ", sub_data, off
@@ -148,7 +157,7 @@ def _read_xp3_entries(xp3_path: Path) -> list[Xp3Entry]:
 def xp3_list_names(xp3_path: Path) -> list[str]:
     """Return file names in an unencrypted XP3 archive, or [] if encrypted/unreadable."""
     try:
-        return [e.name for e in _read_xp3_entries(xp3_path)]
+        return [e.name for e in _read_xp3_entries(xp3_path, need_segments=False)]
     except ExtractionError:
         return []
 
@@ -254,7 +263,7 @@ def extract_xp3_scripts(
     return extracted, encrypted
 
 
-def find_kirikiri_warnings(ctx: ScanContext) -> list[str]:
+def find_kirikiri_warnings(ctx: ScanContext, *, check_pe_cxdec: bool = True) -> list[str]:
     """Check for Kirikiri .tpm plugins or cxdec indicators that often block static unpacking."""
     warnings: list[str] = []
     tpms = ctx.find_by_ext(".tpm")
@@ -264,7 +273,7 @@ def find_kirikiri_warnings(ctx: ScanContext) -> list[str]:
             f"Kirikiri plugin(s) detected ({names}); archive may use custom encryption "
             "(use KrkrExtract/GARbro + --from-extracted if extraction fails)."
         )
-    if ctx.find_pe_markers([b"cxdec"]):
+    if check_pe_cxdec and ctx.find_pe_markers([b"cxdec"]):
         warnings.append(
             "cxdec encryption marker detected; if automatic XP3 extraction fails, "
             "dump scripts with KrkrExtract/GARbro and pass --from-extracted."

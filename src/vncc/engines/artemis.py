@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 import re
 import struct
-from typing import Any
+from typing import Any, BinaryIO
 
 from vncc.counter import has_japanese
 from vncc.engines.base import EnginePlugin
@@ -20,6 +20,11 @@ _NON_JA_LANGS = frozenset({"en", "cn", "zh", "ko", "tw", "es", "fr", "de", "ru"}
 _IGNORED_INLINE_TAGS = frozenset(
     {"ruby", "/ruby", "rt2", "wait", "ex", "font", "/font", "savetitle"}
 )
+_LUA_WS_RE = re.compile(r"[ \t\r\n]+")
+_LUA_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LUA_NUM_RE = re.compile(r"-?[0-9A-Za-z.]+")
+_LUA_DQ_PLAIN_RE = re.compile(r'[^"\\]+')
+_LUA_SQ_PLAIN_RE = re.compile(r"[^'\\]+")
 
 
 class _LuaTable:
@@ -41,19 +46,22 @@ class _LuaParser:
         self.pos = 0
 
     def _skip_ws_and_comments(self) -> None:
-        while self.pos < self.n:
-            ch = self.text[self.pos]
-            if ch in " \t\r\n":
-                self.pos += 1
-                continue
-            if self.text.startswith("--", self.pos):
+        text = self.text
+        n = self.n
+        while self.pos < n:
+            m_ws = _LUA_WS_RE.match(text, self.pos)
+            if m_ws:
+                self.pos = m_ws.end()
+                if self.pos >= n:
+                    break
+            if text.startswith("--", self.pos):
                 self.pos += 2
                 long_eq = self._match_long_bracket_open()
                 if long_eq is not None:
                     self._read_long_bracket(long_eq)
                 else:
-                    nl = self.text.find("\n", self.pos)
-                    self.pos = self.n if nl == -1 else nl + 1
+                    nl = text.find("\n", self.pos)
+                    self.pos = n if nl == -1 else nl + 1
                 continue
             break
 
@@ -85,10 +93,30 @@ class _LuaParser:
         return val
 
     def _read_quoted_string(self, quote: str) -> str:
-        self.pos += 1
+        text = self.text
+        n = self.n
+        pos = self.pos + 1
+        if pos < n and text[pos] == quote:
+            self.pos = pos + 1
+            return ""
+        plain_re = _LUA_DQ_PLAIN_RE if quote == '"' else _LUA_SQ_PLAIN_RE
+        m = plain_re.match(text, pos)
+        if m is not None:
+            end = m.end()
+            if end < n and text[end] == quote:
+                self.pos = end + 1
+                return m.group(0)
+
         out: list[str] = []
-        while self.pos < self.n:
-            ch = self.text[self.pos]
+        self.pos = pos
+        while self.pos < n:
+            m_plain = plain_re.match(text, self.pos)
+            if m_plain is not None:
+                out.append(m_plain.group(0))
+                self.pos = m_plain.end()
+                if self.pos >= n:
+                    break
+            ch = text[self.pos]
             if ch == quote:
                 self.pos += 1
                 break
@@ -97,9 +125,9 @@ class _LuaParser:
                 self.pos += 1
                 continue
             self.pos += 1
-            if self.pos >= self.n:
+            if self.pos >= n:
                 break
-            esc = self.text[self.pos]
+            esc = text[self.pos]
             self.pos += 1
             if esc == "n":
                 out.append("\n")
@@ -117,8 +145,8 @@ class _LuaParser:
                 out.append("\v")
             elif esc in ("\\", '"', "'", "\n"):
                 out.append(esc)
-            elif esc == "x" and self.pos + 2 <= self.n:
-                hx = self.text[self.pos : self.pos + 2]
+            elif esc == "x" and self.pos + 2 <= n:
+                hx = text[self.pos : self.pos + 2]
                 if re.fullmatch(r"[0-9A-Fa-f]{2}", hx):
                     out.append(chr(int(hx, 16)))
                     self.pos += 2
@@ -127,8 +155,8 @@ class _LuaParser:
             elif esc.isdigit():
                 digits = esc
                 for _ in range(2):
-                    if self.pos < self.n and self.text[self.pos].isdigit():
-                        digits += self.text[self.pos]
+                    if self.pos < n and text[self.pos].isdigit():
+                        digits += text[self.pos]
                         self.pos += 1
                     else:
                         break
@@ -138,20 +166,18 @@ class _LuaParser:
         return "".join(out)
 
     def _read_identifier(self) -> str:
-        start = self.pos
-        while self.pos < self.n and (self.text[self.pos].isalnum() or self.text[self.pos] == "_"):
-            self.pos += 1
-        return self.text[start : self.pos]
+        m = _LUA_IDENT_RE.match(self.text, self.pos)
+        if m is not None:
+            self.pos = m.end()
+            return m.group(0)
+        return ""
 
     def _read_number(self) -> float | int:
-        start = self.pos
-        if self.text[self.pos] == "-":
-            self.pos += 1
-        while self.pos < self.n and (
-            self.text[self.pos].isalnum() or self.text[self.pos] in ".xX"
-        ):
-            self.pos += 1
-        token = self.text[start : self.pos]
+        m = _LUA_NUM_RE.match(self.text, self.pos)
+        if m is None:
+            return 0
+        self.pos = m.end()
+        token = m.group(0)
         try:
             if token.lower().startswith(("0x", "-0x")):
                 return int(token, 16)
@@ -261,13 +287,14 @@ class _LuaParser:
 
 
 def _xor_bytes(data: bytes, key: bytes) -> bytes:
-    if not key:
+    if not key or not data:
         return data
+    n = len(data)
     klen = len(key)
-    out = bytearray(data)
-    for i in range(len(out)):
-        out[i] ^= key[i % klen]
-    return bytes(out)
+    full_key = (key * ((n // klen) + 1))[:n]
+    return (int.from_bytes(data, "little") ^ int.from_bytes(full_key, "little")).to_bytes(
+        n, "little"
+    )
 
 
 def _is_standalone_pfs(path: Path) -> bool:
@@ -308,73 +335,85 @@ def _unpack_pfs_archive(pfs_path: Path, dest_dir: Path) -> int:
             volumes.append(nxt)
             idx += 1
 
-    header = pfs_path.read_bytes()
-    if len(header) < 11:
-        raise ExtractionError(f"Truncated PFS archive: {pfs_path.name}")
+    with pfs_path.open("rb") as fh:
+        head7 = fh.read(7)
+        if len(head7) < 7:
+            raise ExtractionError(f"Truncated PFS archive: {pfs_path.name}")
 
-    magic = header[:3]
-    if magic not in (b"pf6", b"pf8"):
-        raise ExtractionError(
-            f"Unsupported PFS version {magic!r} in {pfs_path.name}; unpack externally and pass --from-extracted."
-        )
+        magic = head7[:3]
+        if magic not in (b"pf6", b"pf8"):
+            raise ExtractionError(
+                f"Unsupported PFS version {magic!r} in {pfs_path.name}; unpack externally and pass --from-extracted."
+            )
 
-    try:
-        index_size = struct.unpack_from("<I", header, 3)[0]
-        if 7 + index_size > len(header):
-            raise ExtractionError(f"Corrupt PFS index size in {pfs_path.name}")
-        index_bytes = header[7 : 7 + index_size]
-        xor_key = hashlib.sha1(index_bytes).digest() if magic == b"pf8" else b""
+        try:
+            index_size = struct.unpack_from("<I", head7, 3)[0]
+            index_bytes = fh.read(index_size)
+            if len(index_bytes) < index_size:
+                raise ExtractionError(f"Corrupt PFS index size in {pfs_path.name}")
+            xor_key = hashlib.sha1(index_bytes).digest() if magic == b"pf8" else b""
 
-        count = struct.unpack_from("<I", index_bytes, 0)[0]
-        pos = 4
-        entries: list[tuple[str, int, int]] = []
-        for _ in range(count):
-            (name_len,) = struct.unpack_from("<I", index_bytes, pos)
-            pos += 4
-            raw_name = index_bytes[pos : pos + name_len]
-            pos += name_len
-            _reserved, offset, size = struct.unpack_from("<III", index_bytes, pos)
-            pos += 12
-            rel_name = decode_bytes(raw_name).replace("\\", "/").lstrip("/")
-            entries.append((rel_name, offset, size))
-    except (struct.error, IndexError) as exc:
-        raise ExtractionError(f"Failed to parse PFS index in {pfs_path.name}: {exc}") from exc
+            count = struct.unpack_from("<I", index_bytes, 0)[0]
+            pos = 4
+            entries: list[tuple[str, int, int]] = []
+            for _ in range(count):
+                (name_len,) = struct.unpack_from("<I", index_bytes, pos)
+                pos += 4
+                raw_name = index_bytes[pos : pos + name_len]
+                pos += name_len
+                _reserved, offset, size = struct.unpack_from("<III", index_bytes, pos)
+                pos += 12
+                rel_name = decode_bytes(raw_name).replace("\\", "/").lstrip("/")
+                entries.append((rel_name, offset, size))
+        except (struct.error, IndexError) as exc:
+            raise ExtractionError(f"Failed to parse PFS index in {pfs_path.name}: {exc}") from exc
 
     volume_sizes = [v.stat().st_size for v in volumes]
     extracted = 0
-    for rel_name, offset, size in entries:
-        if not rel_name.lower().endswith(_SCRIPT_EXTS):
-            continue
-        safe_rel = Path(*[p for p in rel_name.split("/") if p and p not in (".", "..")])
-        if not safe_rel.parts:
-            continue
-
-        remaining = size
-        cur_offset = offset
-        chunks: list[bytes] = []
-        for vol_path, vol_size in zip(volumes, volume_sizes):
-            if cur_offset >= vol_size:
-                cur_offset -= vol_size
+    vol_handles: dict[int, BinaryIO] = {}
+    try:
+        for rel_name, offset, size in entries:
+            if not rel_name.lower().endswith(_SCRIPT_EXTS):
                 continue
-            to_read = min(remaining, vol_size - cur_offset)
-            with vol_path.open("rb") as fh:
-                fh.seek(cur_offset)
-                chunks.append(fh.read(to_read))
-            remaining -= to_read
-            cur_offset = 0
-            if remaining <= 0:
-                break
+            safe_rel = Path(*[p for p in rel_name.split("/") if p and p not in (".", "..")])
+            if not safe_rel.parts:
+                continue
 
-        if remaining > 0:
-            raise ExtractionError(
-                f"Missing multi-volume data while reading {rel_name} from {pfs_path.name}"
-            )
+            remaining = size
+            cur_offset = offset
+            chunks: list[bytes] = []
+            for vol_idx, (vol_path, vol_size) in enumerate(zip(volumes, volume_sizes)):
+                if cur_offset >= vol_size:
+                    cur_offset -= vol_size
+                    continue
+                to_read = min(remaining, vol_size - cur_offset)
+                vfh = vol_handles.get(vol_idx)
+                if vfh is None:
+                    vfh = vol_path.open("rb")
+                    vol_handles[vol_idx] = vfh
+                vfh.seek(cur_offset)
+                chunks.append(vfh.read(to_read))
+                remaining -= to_read
+                cur_offset = 0
+                if remaining <= 0:
+                    break
 
-        payload = _xor_bytes(b"".join(chunks), xor_key)
-        out_path = dest_dir / safe_rel
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(payload)
-        extracted += 1
+            if remaining > 0:
+                raise ExtractionError(
+                    f"Missing multi-volume data while reading {rel_name} from {pfs_path.name}"
+                )
+
+            payload = _xor_bytes(b"".join(chunks), xor_key)
+            out_path = dest_dir / safe_rel
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(payload)
+            extracted += 1
+    finally:
+        for vfh in vol_handles.values():
+            try:
+                vfh.close()
+            except OSError:
+                pass
 
     return extracted
 

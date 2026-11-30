@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
+import os
 from pathlib import Path
 import re
 import shutil
@@ -89,6 +91,73 @@ def _scene_dat_files(folder: Path) -> list[Path]:
         for p in folder.rglob("*.dat")
         if p.is_file() and p.name.lower() not in {"gameexe.dat", "暗号.dat"}
     )
+
+
+def _run_siglus_textmap_parallel(
+    ssu: str,
+    work_dir: Path,
+    dat_files: list[Path],
+    winning_angou: Path | None,
+) -> None:
+    """Shard .dat files across worker processes to parallelize `siglus-ssu -m`."""
+    workers = min(os.cpu_count() or 4, 8, len(dat_files))
+    angou_files = [
+        p for p in work_dir.rglob("*") if p.is_file() and p.name == "暗号.dat"
+    ]
+
+    # Largest-first greedy assignment balances CSV extraction time across shards.
+    ordered = sorted(dat_files, key=lambda p: (-p.stat().st_size, str(p)))
+    shard_dirs: list[Path] = []
+    shard_loads = [0] * workers
+    shard_assignments: list[list[tuple[Path, Path]]] = [[] for _ in range(workers)]
+
+    for i in range(workers):
+        sd = work_dir / f"_vncc_shard_{i}"
+        sd.mkdir(parents=True, exist_ok=True)
+        for ang in angou_files:
+            shutil.copy2(ang, sd / ang.name)
+        shard_dirs.append(sd)
+
+    try:
+        for orig_dat in ordered:
+            target_idx = min(range(workers), key=shard_loads.__getitem__)
+            rel = orig_dat.relative_to(work_dir)
+            shard_dat = shard_dirs[target_idx] / rel
+            shard_dat.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(orig_dat), str(shard_dat))
+            shard_assignments[target_idx].append((orig_dat, shard_dat))
+            shard_loads[target_idx] += shard_dat.stat().st_size
+
+        def _run_shard(sd: Path) -> tuple[int, str]:
+            cmd_tm = [ssu, "-m", str(sd)]
+            if winning_angou is not None:
+                cmd_tm.extend(["--angou", str(winning_angou)])
+            res = run_tool(cmd_tm)
+            return res.returncode, (res.stderr or res.stdout or "").strip()
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_run_shard, shard_dirs))
+
+        for sd in shard_dirs:
+            for csv_file in sd.rglob("*.dat.csv"):
+                dst = work_dir / csv_file.relative_to(sd)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(csv_file), str(dst))
+
+        for pairs in shard_assignments:
+            for orig_dat, shard_dat in pairs:
+                if shard_dat.exists() and not orig_dat.exists():
+                    orig_dat.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(shard_dat), str(orig_dat))
+
+        for rc, err in results:
+            if rc != 0 and not any(work_dir.rglob("*.dat.csv")):
+                raise ExtractionError(
+                    f"siglus-ssu -m failed on extracted .dat files: {err}"
+                )
+    finally:
+        for sd in shard_dirs:
+            shutil.rmtree(sd, ignore_errors=True)
 
 
 class SiglusPlugin(EnginePlugin):
@@ -236,16 +305,20 @@ class SiglusPlugin(EnginePlugin):
             )
 
         # Generate .dat.csv textmaps if scene .dat files were extracted without CSVs.
-        if _scene_dat_files(work_dir) and not any(work_dir.rglob("*.dat.csv")):
-            cmd_tm = [ssu, "-m", str(work_dir)]
-            if winning_angou is not None:
-                cmd_tm.extend(["--angou", str(winning_angou)])
-            tm_res = run_tool(cmd_tm)
-            if tm_res.returncode != 0 and not any(work_dir.rglob("*.dat.csv")):
-                err = (tm_res.stderr or tm_res.stdout or "").strip()
-                raise ExtractionError(
-                    f"siglus-ssu -m failed on extracted .dat files: {err}"
-                )
+        dat_files = _scene_dat_files(work_dir)
+        if dat_files and not any(work_dir.rglob("*.dat.csv")):
+            if len(dat_files) >= 12:
+                _run_siglus_textmap_parallel(ssu, work_dir, dat_files, winning_angou)
+            else:
+                cmd_tm = [ssu, "-m", str(work_dir)]
+                if winning_angou is not None:
+                    cmd_tm.extend(["--angou", str(winning_angou)])
+                tm_res = run_tool(cmd_tm)
+                if tm_res.returncode != 0 and not any(work_dir.rglob("*.dat.csv")):
+                    err = (tm_res.stderr or tm_res.stdout or "").strip()
+                    raise ExtractionError(
+                        f"siglus-ssu -m failed on extracted .dat files: {err}"
+                    )
 
         return work_dir
 

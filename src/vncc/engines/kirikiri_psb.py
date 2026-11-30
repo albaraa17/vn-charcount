@@ -15,6 +15,7 @@ from vncc.engines.base import EnginePlugin
 from vncc.engines.kirikiri_common import (
     extract_xp3_scripts,
     find_kirikiri_warnings,
+    is_media_xp3,
     sort_xp3_archives,
     xp3_list_names,
 )
@@ -31,6 +32,8 @@ from vncc.utils.scan import ScanContext
 from vncc.utils.subprocess import find_tool, run_tool
 
 _EMOTE_CTRL_RE = re.compile(r"%[^;\s]*;")
+_ROOT_TEXT_KEYS = frozenset({"scenes", "texts", "selects", "list"})
+_SCENE_TEXT_KEYS = frozenset({"texts", "selects"})
 
 
 def _read_psb_int_array(buf: bytes, pos: int) -> tuple[list[int], int]:
@@ -53,6 +56,12 @@ def _read_psb_int_array(buf: bytes, pos: int) -> tuple[list[int], int]:
     end = pos + cnt * elen
     if end > len(buf):
         raise ExtractionError("PSB int-array extends past end of buffer")
+    if elen == 1:
+        return list(buf[pos:end]), end
+    if elen == 2:
+        return list(struct.unpack_from(f"<{cnt}H", buf, pos)), end
+    if elen == 4:
+        return list(struct.unpack_from(f"<{cnt}I", buf, pos)), end
     arr = [
         int.from_bytes(buf[pos + i * elen : pos + (i + 1) * elen], "little", signed=False)
         for i in range(cnt)
@@ -60,7 +69,7 @@ def _read_psb_int_array(buf: bytes, pos: int) -> tuple[list[int], int]:
     return arr, end
 
 
-def parse_psb_bytes(data: bytes) -> dict[str, Any]:
+def parse_psb_bytes(data: bytes, *, text_only: bool = False) -> dict[str, Any]:
     """Decode an unencrypted binary PSB (.scn / mdf-wrapped PSB) into a Python dict."""
     try:
         if data[:4] == b"mdf\x00":
@@ -107,15 +116,21 @@ def parse_psb_bytes(data: bytes) -> dict[str, Any]:
             names.append(bytes(chars).rstrip(b"\x00").decode("utf-8", errors="replace"))
 
         str_offs, _ = _read_psb_int_array(data, off_strs)
+        str_cache: dict[int, str] = {}
 
         def _get_str(idx: int) -> str:
+            cached = str_cache.get(idx)
+            if cached is not None:
+                return cached
             o = off_strs_data + str_offs[idx]
             end = data.find(b"\x00", o)
             if end == -1:
                 end = len(data)
-            return data[o:end].decode("utf-8", errors="replace")
+            val = data[o:end].decode("utf-8", errors="replace")
+            str_cache[idx] = val
+            return val
 
-        def _decode_val(pos: int) -> Any:
+        def _decode_val(pos: int, filter_mode: str | None = None) -> Any:
             t = data[pos]
             pos += 1
             if t == 0x01:
@@ -148,14 +163,33 @@ def parse_psb_bytes(data: bytes) -> dict[str, Any]:
                 return struct.unpack_from("<d", data, pos)[0]
             if t == 0x20:
                 item_offs, base = _read_psb_int_array(data, pos)
-                return [_decode_val(base + o) for o in item_offs]
+                if text_only and filter_mode == "scenes_list":
+                    return [
+                        _decode_val(
+                            base + o,
+                            "scenes_list" if data[base + o] == 0x20 else "scene",
+                        )
+                        for o in item_offs
+                    ]
+                return [_decode_val(base + o, None) for o in item_offs]
             if t == 0x21:
                 k_ids, p_v = _read_psb_int_array(data, pos)
                 v_offs, base = _read_psb_int_array(data, p_v)
-                return {names[k]: _decode_val(base + o) for k, o in zip(k_ids, v_offs)}
+                if not text_only or filter_mode not in ("root", "scene"):
+                    return {names[k]: _decode_val(base + o, None) for k, o in zip(k_ids, v_offs)}
+                allowed = _ROOT_TEXT_KEYS if filter_mode == "root" else _SCENE_TEXT_KEYS
+                out: dict[str, Any] = {}
+                for k, o in zip(k_ids, v_offs):
+                    kname = names[k]
+                    if kname in allowed:
+                        sub_mode = (
+                            "scenes_list" if (filter_mode == "root" and kname == "scenes") else None
+                        )
+                        out[kname] = _decode_val(base + o, sub_mode)
+                return out
             raise ExtractionError(f"Unsupported PSB value tag {t:#x} at offset {pos - 1}")
 
-        root = _decode_val(off_entries)
+        root = _decode_val(off_entries, "root" if text_only else None)
         if not isinstance(root, dict):
             raise ExtractionError("PSB root entry is not an object dictionary")
         return root
@@ -214,17 +248,27 @@ class KirikiriPsbPlugin(EnginePlugin):
 
     def detect(self, ctx: ScanContext) -> DetectResult | None:
         xp3s = sort_xp3_archives(ctx.find_by_ext(".xp3"))
-        has_krkr_pe = bool(ctx.find_pe_markers([b"TVP(KIRIKIRI)", b"Kirikiri"]))
-        if not xp3s and not has_krkr_pe:
+        if not xp3s and not ctx.find_pe_markers([b"TVP(KIRIKIRI)", b"Kirikiri"]):
             return None
 
-        has_emote_dll = ctx.has_name("emotedriver.dll") or ctx.has_name("motionplayer.dll")
         has_loose_scn = bool(ctx.find_by_ext(".scn"))
+        if has_loose_scn:
+            warnings = find_kirikiri_warnings(ctx, check_pe_cxdec=False)
+            return DetectResult(
+                engine_id=self.engine_id,
+                display_name=self.display_name,
+                confidence=0.95,
+                reason="Found Kirikiri + Emote/PSB (.scn) indicators",
+                warnings=warnings,
+            )
+
+        has_emote_dll = ctx.has_name("emotedriver.dll") or ctx.has_name("motionplayer.dll")
+        scan_xp3s = [p for p in xp3s if not is_media_xp3(p)] or xp3s
 
         readable_xp3_count = 0
         has_xp3_scn = False
         has_xp3_ks = False
-        for xp3 in xp3s[:8]:
+        for xp3 in scan_xp3s[:8]:
             names = xp3_list_names(xp3)
             if not names:
                 continue
@@ -233,11 +277,14 @@ class KirikiriPsbPlugin(EnginePlugin):
                 low_n = name.lower()
                 if low_n.endswith(".scn"):
                     has_xp3_scn = True
+                    break
                 elif low_n.endswith(".ks"):
                     has_xp3_ks = True
+            if has_xp3_scn:
+                break
 
-        if has_loose_scn or has_xp3_scn:
-            warnings = find_kirikiri_warnings(ctx)
+        if has_xp3_scn:
+            warnings = find_kirikiri_warnings(ctx, check_pe_cxdec=False)
             return DetectResult(
                 engine_id=self.engine_id,
                 display_name=self.display_name,
@@ -371,7 +418,7 @@ class KirikiriPsbPlugin(EnginePlugin):
             rel = scn.relative_to(script_dir).as_posix()
             extra = is_extra_script(rel)
             try:
-                data = parse_psb_bytes(scn.read_bytes())
+                data = parse_psb_bytes(scn.read_bytes(), text_only=True)
                 parsed_any = True
                 self._parse_psb_dict(data, rel, extra, units, skipped)
             except ExtractionError as exc:

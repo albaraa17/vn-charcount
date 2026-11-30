@@ -15,6 +15,19 @@ _FURIGANA_BAR_RE = re.compile(r"[｜|]([^《》\r\n]+?)《[^《》\r\n]+?》")
 _FURIGANA_BRACKET_RE = re.compile(
     r"\[([^/\[\]\r\n]+?)/([ぁ-ゖァ-ヶーｦ-ﾟ\s]+?)\]"
 )
+_KANJI_RE = re.compile(
+    r"[\u3005-\u3007\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF"
+    r"\U00020000-\U0002EBEF\U00030000-\U000323AF]"
+)
+_JP_CHAR_CLASS = (
+    r"\u3005-\u3007\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FC-\u30FF"
+    r"\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF66-\uFF9F"
+    r"\U00020000-\U0002EBEF\U00030000-\U000323AF"
+)
+_JP_CHAR_RE = re.compile(f"[{_JP_CHAR_CLASS}]")
+_NON_JP_RE = re.compile(f"[^{_JP_CHAR_CLASS}]+")
+_NON_JP_OR_ALNUM_RE = re.compile(rf"(?:(?![{_JP_CHAR_CLASS}])[\W_])+")
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 def is_kanji(ch: str) -> bool:
@@ -51,7 +64,7 @@ def is_jp_char(ch: str) -> bool:
 
 def has_japanese(text: str) -> bool:
     """Return True if text contains at least one Japanese character."""
-    return any(is_jp_char(ch) for ch in text)
+    return bool(_JP_CHAR_RE.search(text))
 
 
 def strip_common_ruby(text: str) -> str:
@@ -73,10 +86,10 @@ def count_chars_in_text(
     if not text:
         return 0
     if profile == "raw":
-        return sum(1 for ch in text if not ch.isspace())
+        return len(_WHITESPACE_RE.sub("", text))
     if include_alnum:
-        return sum(1 for ch in text if is_jp_char(ch) or ch.isalnum())
-    return sum(1 for ch in text if is_jp_char(ch))
+        return len(_NON_JP_OR_ALNUM_RE.sub("", text))
+    return len(_NON_JP_RE.sub("", text))
 
 
 def count_parse_result(
@@ -164,9 +177,7 @@ def count_parse_result(
         elif unit.kind == "speaker":
             speaker_chars += n
 
-        for ch in cleaned:
-            if is_kanji(ch):
-                kanji_set.add(ch)
+        kanji_set.update(_KANJI_RE.findall(cleaned))
 
         if sample_size > 0 and len(sample_counted) < sample_size:
             entry = {

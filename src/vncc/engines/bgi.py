@@ -38,7 +38,12 @@ def _bgi_update_key(key: int) -> tuple[int, int]:
     return (new_key >> 16) & 0x7FFF, new_key
 
 
-def _decompress_bgi_dsc(data: bytes, *, max_out: int | None = None) -> bytes:
+def _decompress_bgi_dsc(
+    data: bytes,
+    *,
+    max_out: int | None = None,
+    require_prefix: bytes | None = None,
+) -> bytes:
     """Decompress a BGI `DSC FORMAT 1.00\\0` Huffman + LZ77 payload."""
     if len(data) < 544 or data[:16] != _DSC_MAGIC:
         raise ExtractionError("Invalid BGI DSC header")
@@ -65,31 +70,69 @@ def _decompress_bgi_dsc(data: bytes, *, max_out: int | None = None) -> bytes:
     if max_len > 32:
         raise ExtractionError("Corrupt BGI DSC Huffman bit length")
 
-    root: list[object] = [None, None]
-    level: list[list[object]] = [root]
+    # Build flat canonical Huffman tree + 8-bit fast lookup table.
+    left: list[int] = [-1]
+    right: list[int] = [-1]
+    leaf: list[int] = [-1]
+    level: list[int] = [0]
     by_depth: dict[int, list[int]] = {}
     for bl, sym in syms_by_len:
         by_depth.setdefault(bl, []).append(sym)
 
     for depth in range(1, max_len + 1):
-        slots: list[tuple[list[object], int]] = []
-        for node in level:
-            slots.append((node, 0))
-            slots.append((node, 1))
+        slots: list[tuple[int, int]] = []
+        for node_idx in level:
+            slots.append((node_idx, 0))
+            slots.append((node_idx, 1))
         leaves = by_depth.get(depth, ())
         if len(leaves) > len(slots):
             raise ExtractionError("Corrupt BGI DSC canonical Huffman tree")
         for idx, sym in enumerate(leaves):
-            parent, branch = slots[idx]
-            parent[branch] = sym
-        next_level: list[list[object]] = []
-        for parent, branch in slots[len(leaves) :]:
-            child: list[object] = [None, None]
-            parent[branch] = child
-            next_level.append(child)
+            parent_idx, branch = slots[idx]
+            child_idx = len(left)
+            left.append(-1)
+            right.append(-1)
+            leaf.append(sym)
+            if branch == 0:
+                left[parent_idx] = child_idx
+            else:
+                right[parent_idx] = child_idx
+        next_level: list[int] = []
+        for parent_idx, branch in slots[len(leaves) :]:
+            child_idx = len(left)
+            left.append(-1)
+            right.append(-1)
+            leaf.append(-1)
+            if branch == 0:
+                left[parent_idx] = child_idx
+            else:
+                right[parent_idx] = child_idx
+            next_level.append(child_idx)
         level = next_level
         if not level:
             break
+
+    # Encode 8-bit LUT: >=0 is symbol, <=-2 means internal node -(val+2) after 8 bits, -1 is invalid.
+    fast_val = [-1] * 256
+    fast_len = [0] * 256
+    for idx in range(256):
+        node = 0
+        for step in range(1, 9):
+            bit = (idx >> (8 - step)) & 1
+            nxt = right[node] if bit else left[node]
+            if nxt < 0:
+                node = -1
+                break
+            node = nxt
+            sym = leaf[node]
+            if sym >= 0:
+                fast_val[idx] = sym
+                fast_len[idx] = step
+                break
+        else:
+            if node >= 0:
+                fast_val[idx] = -node - 2
+                fast_len[idx] = 8
 
     src = data
     src_pos = 544
@@ -97,41 +140,72 @@ def _decompress_bgi_dsc(data: bytes, *, max_out: int | None = None) -> bytes:
     bit_buf = 0
     bit_cnt = 0
 
-    def _read_bits(n: int) -> int:
-        nonlocal src_pos, bit_buf, bit_cnt
-        while bit_cnt < n:
+    out = bytearray()
+    req_len = len(require_prefix) if require_prefix is not None else 0
+
+    for _ in range(dec_count):
+        while bit_cnt < 8:
             b = src[src_pos] if src_pos < src_len else 0
             src_pos += 1
             bit_buf = (bit_buf << 8) | b
             bit_cnt += 8
-        bit_cnt -= n
-        val = (bit_buf >> bit_cnt) & ((1 << n) - 1)
-        bit_buf &= (1 << bit_cnt) - 1
-        return val
 
-    out = bytearray()
-    for _ in range(dec_count):
-        node: object = root
-        while isinstance(node, list):
-            if bit_cnt == 0:
-                b = src[src_pos] if src_pos < src_len else 0
-                src_pos += 1
-                bit_buf = b
-                bit_cnt = 8
-            bit_cnt -= 1
-            bit = (bit_buf >> bit_cnt) & 1
+        top8 = (bit_buf >> (bit_cnt - 8)) & 0xFF
+        fval = fast_val[top8]
+        if fval >= 0:
+            bit_cnt -= fast_len[top8]
             bit_buf &= (1 << bit_cnt) - 1
-            node = node[bit]
-            if node is None:
-                raise ExtractionError("Corrupt BGI DSC bitstream")
-        sym = int(node)
+            sym = fval
+        elif fval == -1:
+            raise ExtractionError("Corrupt BGI DSC bitstream")
+        else:
+            node = -fval - 2
+            bit_cnt -= 8
+            bit_buf &= (1 << bit_cnt) - 1
+            while True:
+                if bit_cnt == 0:
+                    b = src[src_pos] if src_pos < src_len else 0
+                    src_pos += 1
+                    bit_buf = b
+                    bit_cnt = 8
+                bit_cnt -= 1
+                bit = (bit_buf >> bit_cnt) & 1
+                bit_buf &= (1 << bit_cnt) - 1
+                node = right[node] if bit else left[node]
+                if node < 0:
+                    raise ExtractionError("Corrupt BGI DSC bitstream")
+                sym = leaf[node]
+                if sym >= 0:
+                    break
+
         if sym < 256:
             out.append(sym)
         else:
             length = (sym & 0xFF) + 2
-            dist = _read_bits(12) + 2
-            for _ in range(length):
-                out.append(out[len(out) - dist] if dist <= len(out) else 0)
+            while bit_cnt < 12:
+                b = src[src_pos] if src_pos < src_len else 0
+                src_pos += 1
+                bit_buf = (bit_buf << 8) | b
+                bit_cnt += 8
+            bit_cnt -= 12
+            dist = ((bit_buf >> bit_cnt) & 0xFFF) + 2
+            bit_buf &= (1 << bit_cnt) - 1
+            if dist <= len(out):
+                if dist >= length:
+                    start = len(out) - dist
+                    out.extend(out[start : start + length])
+                else:
+                    for _ in range(length):
+                        out.append(out[len(out) - dist])
+            else:
+                for _ in range(length):
+                    out.append(out[len(out) - dist] if dist <= len(out) else 0)
+
+        if require_prefix is not None and len(out) >= req_len:
+            if out[:req_len] != require_prefix:
+                return b""
+            require_prefix = None
+
         if len(out) >= target_limit:
             break
 
@@ -244,14 +318,10 @@ def _unpack_bgi_arc(arc_path: Path, dest_dir: Path) -> int:
                         continue
                     raw_dsc = head + fh.read(size - len(head))
                     try:
-                        probe = _decompress_bgi_dsc(raw_dsc, max_out=64)
+                        payload = _decompress_bgi_dsc(raw_dsc, require_prefix=_SCRIPT_MAGIC)
                     except ExtractionError:
                         continue
-                    if not probe.startswith(_SCRIPT_MAGIC):
-                        continue
-                    try:
-                        payload = _decompress_bgi_dsc(raw_dsc)
-                    except ExtractionError:
+                    if not payload.startswith(_SCRIPT_MAGIC):
                         continue
                 else:
                     if size > 4 * 1024 * 1024:
@@ -301,35 +371,35 @@ def _parse_bgi_script(
     extra = is_extra_script(rel)
 
     # First locate string pool boundary from valid push_str targets.
+    word_count = (len(data) - code_start) // 4
+    words = struct.unpack_from(f"<{word_count}I", data, code_start)
     string_pool_start = len(data)
-    pos = code_start
-    while pos + 4 <= string_pool_start:
-        op = struct.unpack_from("<I", data, pos)[0]
-        if op == _OP_PUSH_STR and pos + 8 <= len(data):
-            rel_off = struct.unpack_from("<I", data, pos + 4)[0]
-            target = code_start + rel_off
+    wi = 0
+    while code_start + (wi + 1) * 4 <= string_pool_start and wi < word_count:
+        if words[wi] == _OP_PUSH_STR and wi + 1 < word_count:
+            target = code_start + words[wi + 1]
+            pos = code_start + wi * 4
             if (
                 pos + 8 <= target < string_pool_start
                 and _is_valid_bgi_string(data, target, code_start)
             ):
                 string_pool_start = target
-            pos += 8
+            wi += 2
             continue
-        pos += 4
+        wi += 1
 
     # Walk instructions using discovered string_pool_start.
     pushed_strings: list[str] = []
     found_display_op = False
-    pos = code_start
-    while pos + 4 <= string_pool_start:
-        op = struct.unpack_from("<I", data, pos)[0]
-        if op == _OP_PUSH_STR and pos + 8 <= string_pool_start:
-            rel_off = struct.unpack_from("<I", data, pos + 4)[0]
-            target = code_start + rel_off
+    limit_wi = min(word_count, max(0, (string_pool_start - code_start) // 4))
+    wi = 0
+    while wi < limit_wi:
+        op = words[wi]
+        if op == _OP_PUSH_STR and wi + 1 < limit_wi:
+            target = code_start + words[wi + 1]
             if _is_valid_bgi_string(data, target, code_start):
-                s = _read_c_string(data, target)
-                pushed_strings.append(s)
-            pos += 8
+                pushed_strings.append(_read_c_string(data, target))
+            wi += 2
             continue
 
         if op == _OP_MSG_SHOW:
@@ -371,7 +441,7 @@ def _parse_bgi_script(
                     )
             pushed_strings = pushed_strings[-4:]
 
-        pos += 4
+        wi += 1
 
     for leftover in pushed_strings:
         if leftover and has_japanese(leftover):
