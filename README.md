@@ -5,9 +5,15 @@ Modular, engine-aware Japanese character counter for Visual Novels—built for c
 ## Features
 
 - **3-Stage Pipeline**: Engine Fingerprinting → Archive Extraction → Engine-Aware Script Parsing → Canonical Counting.
-- **`--from-extracted` Escape Hatch**: Run parsers directly on manually unpacked script folders (e.g. via GARbro or `KrkrExtract`) for games with custom DRM or day-one `cxdec`.
-- **Canonical Counting Rules**: Counts Japanese dialogue, narration, and choices (kanji, kana, iteration marks, prolonged sound mark) while excluding speaker names, furigana/ruby, punctuation, whitespace, and non-story scripts by default.
-- **Audit Mode**: `--by-file` and `--debug-sample` surface per-file counts alongside sampled counted and skipped Japanese lines to catch missed macros or opcodes quickly.
+- **20 Supported Engines**:
+  - **Phase 1 (MVP):** `siglus`, `artemis`, `tyrano`, `kirikiri_psb`, `kirikiri_kag`
+  - **Phase 2 (Gap Fillers):** `unity`, `bgi`, `willplus`, `yuris`
+  - **Phase 3 (Long Tail):** `renpy`, `catsystem2`, `nscripter`, `lucasystem`, `qlie`
+  - **Phase 6 (Library Additions):** `majiro`, `leaf`, `softpal`, `typemoon`, `kogado`, `lightvn`
+- **External Unpacker Fallback (`--unpacker`)**: Automatically falls back to `GARbro.Console` (via `VNCC_GARBRO_CONSOLE` / [`tools/garbro_cli`](tools/garbro_cli/README.md)) or `arc_unpacker` (via `VNCC_ARC_UNPACKER`) when native extraction hits encrypted or custom-compressed archives.
+- **`--from-extracted` Escape Hatch**: Run parsers directly on manually unpacked script folders (e.g. via GARbro GUI or `KrkrExtract`) for games with custom DRM or `cxdec`.
+- **Canonical Counting Rules**: Counts Japanese dialogue, narration, and choices (kanji, kana, iteration marks, prolonged sound mark, and alphanumerics by default—disable with `--no-include-alnum`) while excluding speaker names, furigana/ruby, punctuation, whitespace, and non-story scripts.
+- **Audit Mode**: `--by-file` and `--debug-sample` surface per-file counts alongside sampled counted and skipped Japanese lines.
 
 ## Installation
 
@@ -27,6 +33,9 @@ pip install -e ".[siglus,unity,pe]"
 # Auto-detect engine, unpack scripts to a temp dir, parse, and count
 vncc count "D:\VNs\SomeGame"
 
+# Force external unpacker fallback (auto | native | garbro | arc_unpacker)
+vncc count "D:\VNs\EncryptedGame" --unpacker auto
+
 # Count from an already-unpacked script folder
 vncc count "D:\VNs\unpacked_scripts" --engine siglus --from-extracted
 
@@ -39,7 +48,7 @@ vncc count "D:\VNs\SomeGame" --json report.json
 # Fingerprint a VN directory without extracting
 vncc detect "D:\VNs\SomeGame"
 
-# List supported engines and check external tool availability
+# List all 20 supported engines and check tool availability
 vncc engines
 vncc doctor
 ```

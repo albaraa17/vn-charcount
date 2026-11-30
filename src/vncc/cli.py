@@ -16,9 +16,9 @@ from vncc import __version__
 from vncc.counter import VALID_PROFILES
 from vncc.detector import detect_engines
 from vncc.engines import list_engines
+from vncc.extractors import VALID_UNPACKERS, get_external_unpacker_statuses
 from vncc.models import ExtractionError
 from vncc.pipeline import run_count
-from vncc.utils.subprocess import find_tool
 
 
 def _ensure_utf8_stdio() -> None:
@@ -118,11 +118,12 @@ def doctor() -> None:
             loc = ts.path or ts.note
             table.add_row(f"{plugin.engine_id}:{ts.name}", status, loc)
 
-    for fallback_tool in ("GARbro.Console", "arc_unpacker"):
-        if fallback_tool not in seen_tools:
-            p = find_tool(fallback_tool)
-            status = "[green]available[/green]" if p else "[dim]not found[/dim]"
-            table.add_row(f"optional:{fallback_tool}", status, p or "")
+    for ts in get_external_unpacker_statuses():
+        if ts.name in seen_tools:
+            continue
+        status = "[green]available[/green]" if ts.available else "[dim]not found[/dim]"
+        loc = ts.path or ts.note
+        table.add_row(f"external:{ts.name}", status, loc)
 
     console.print(table)
 
@@ -179,6 +180,11 @@ def count(
         "--keep-extracted",
         help="Extract archives into this directory instead of a temporary directory.",
     ),
+    unpacker: str = typer.Option(
+        "auto",
+        "--unpacker",
+        help="Extraction backend: auto, native, garbro, or arc_unpacker.",
+    ),
 ) -> None:
     """Count Japanese characters in a Visual Novel or extracted script directory."""
     _ensure_utf8_stdio()
@@ -187,6 +193,12 @@ def count(
     if profile not in VALID_PROFILES:
         console.print(
             f"[red]Error:[/red] Invalid profile {profile!r}. Choose from: {', '.join(VALID_PROFILES)}"
+        )
+        raise typer.Exit(code=2)
+
+    if unpacker not in VALID_UNPACKERS:
+        console.print(
+            f"[red]Error:[/red] Invalid unpacker {unpacker!r}. Choose from: {', '.join(VALID_UNPACKERS)}"
         )
         raise typer.Exit(code=2)
 
@@ -200,6 +212,7 @@ def count(
             include_alnum=include_alnum,
             sample_size=debug_sample,
             keep_extracted=keep_extracted,
+            unpacker=unpacker,  # type: ignore[arg-type]
         )
     except (FileNotFoundError, KeyError, ValueError, ExtractionError, RuntimeError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
