@@ -1,0 +1,42 @@
+"""Engine plugin registry."""
+
+from __future__ import annotations
+
+from vncc.engines.base import EnginePlugin
+
+_REGISTRY: dict[str, EnginePlugin] = {}
+_BUILTINS_LOADED = False
+
+
+def register_engine(plugin: EnginePlugin) -> None:
+    """Register an EnginePlugin instance by its engine_id."""
+    _REGISTRY[plugin.engine_id] = plugin
+
+
+def unregister_engine(engine_id: str) -> None:
+    """Remove an EnginePlugin from the registry (mainly for testing)."""
+    _REGISTRY.pop(engine_id, None)
+
+
+def load_builtin_engines() -> None:
+    """Load all available built-in engine plugins idempotently."""
+    global _BUILTINS_LOADED
+    if _BUILTINS_LOADED:
+        return
+    _BUILTINS_LOADED = True
+    # Engine modules will be imported here as phases are implemented.
+
+
+def get_engine(engine_id: str) -> EnginePlugin:
+    """Look up a registered EnginePlugin by engine_id."""
+    load_builtin_engines()
+    if engine_id not in _REGISTRY:
+        available = ", ".join(sorted(_REGISTRY)) or "(none)"
+        raise KeyError(f"Unknown engine {engine_id!r}. Available: {available}")
+    return _REGISTRY[engine_id]
+
+
+def list_engines() -> list[EnginePlugin]:
+    """Return all registered EnginePlugin instances sorted by engine_id."""
+    load_builtin_engines()
+    return [_REGISTRY[k] for k in sorted(_REGISTRY)]

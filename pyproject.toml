@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vn-charcount"
+version = "0.1.0"
+description = "Modular engine-aware Japanese character counter for Visual Novels"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12",
+    "rich>=13.0",
+]
+
+[project.optional-dependencies]
+pe = ["pefile"]
+unity = ["UnityPy"]
+siglus = ["siglus-ssu"]
+dev = ["pytest"]
+
+[project.scripts]
+vncc = "vncc.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
