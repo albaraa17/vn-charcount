@@ -1,0 +1,619 @@
+"""Artemis Engine plugin (.pfs PF6/PF8 unpacker + .ast Lua table parser)."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import re
+import struct
+from typing import Any
+
+from vncc.counter import has_japanese
+from vncc.engines.base import EnginePlugin
+from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
+from vncc.utils.encoding import decode_bytes, read_text_file
+from vncc.utils.extra import is_extra_script
+from vncc.utils.scan import ScanContext
+
+_SCRIPT_EXTS = (".ast", ".lua")
+_NON_JA_LANGS = frozenset({"en", "cn", "zh", "ko", "tw", "es", "fr", "de", "ru"})
+_IGNORED_INLINE_TAGS = frozenset(
+    {"ruby", "/ruby", "rt2", "wait", "ex", "font", "/font", "savetitle"}
+)
+
+
+class _LuaTable:
+    """Lightweight representation of a Lua table preserving list items and key-values."""
+
+    __slots__ = ("items", "kv")
+
+    def __init__(self) -> None:
+        self.items: list[Any] = []
+        self.kv: dict[Any, Any] = {}
+
+
+class _LuaParser:
+    """Safe recursive-descent parser for Artemis .ast Lua data files (no eval)."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.n = len(text)
+        self.pos = 0
+
+    def _skip_ws_and_comments(self) -> None:
+        while self.pos < self.n:
+            ch = self.text[self.pos]
+            if ch in " \t\r\n":
+                self.pos += 1
+                continue
+            if self.text.startswith("--", self.pos):
+                self.pos += 2
+                long_eq = self._match_long_bracket_open()
+                if long_eq is not None:
+                    self._read_long_bracket(long_eq)
+                else:
+                    nl = self.text.find("\n", self.pos)
+                    self.pos = self.n if nl == -1 else nl + 1
+                continue
+            break
+
+    def _match_long_bracket_open(self) -> int | None:
+        if self.pos >= self.n or self.text[self.pos] != "[":
+            return None
+        j = self.pos + 1
+        while j < self.n and self.text[j] == "=":
+            j += 1
+        if j < self.n and self.text[j] == "[":
+            eq_count = j - (self.pos + 1)
+            self.pos = j + 1
+            return eq_count
+        return None
+
+    def _read_long_bracket(self, eq_count: int) -> str:
+        if self.pos < self.n and self.text[self.pos] == "\n":
+            self.pos += 1
+        elif self.text.startswith("\r\n", self.pos):
+            self.pos += 2
+        closing = "]" + ("=" * eq_count) + "]"
+        end = self.text.find(closing, self.pos)
+        if end == -1:
+            val = self.text[self.pos :]
+            self.pos = self.n
+            return val
+        val = self.text[self.pos : end]
+        self.pos = end + len(closing)
+        return val
+
+    def _read_quoted_string(self, quote: str) -> str:
+        self.pos += 1
+        out: list[str] = []
+        while self.pos < self.n:
+            ch = self.text[self.pos]
+            if ch == quote:
+                self.pos += 1
+                break
+            if ch != "\\":
+                out.append(ch)
+                self.pos += 1
+                continue
+            self.pos += 1
+            if self.pos >= self.n:
+                break
+            esc = self.text[self.pos]
+            self.pos += 1
+            if esc == "n":
+                out.append("\n")
+            elif esc == "r":
+                out.append("\r")
+            elif esc == "t":
+                out.append("\t")
+            elif esc == "a":
+                out.append("\a")
+            elif esc == "b":
+                out.append("\b")
+            elif esc == "f":
+                out.append("\f")
+            elif esc == "v":
+                out.append("\v")
+            elif esc in ("\\", '"', "'", "\n"):
+                out.append(esc)
+            elif esc == "x" and self.pos + 2 <= self.n:
+                hx = self.text[self.pos : self.pos + 2]
+                if re.fullmatch(r"[0-9A-Fa-f]{2}", hx):
+                    out.append(chr(int(hx, 16)))
+                    self.pos += 2
+                else:
+                    out.append("x")
+            elif esc.isdigit():
+                digits = esc
+                for _ in range(2):
+                    if self.pos < self.n and self.text[self.pos].isdigit():
+                        digits += self.text[self.pos]
+                        self.pos += 1
+                    else:
+                        break
+                out.append(chr(int(digits) & 0xFF))
+            else:
+                out.append(esc)
+        return "".join(out)
+
+    def _read_identifier(self) -> str:
+        start = self.pos
+        while self.pos < self.n and (self.text[self.pos].isalnum() or self.text[self.pos] == "_"):
+            self.pos += 1
+        return self.text[start : self.pos]
+
+    def _read_number(self) -> float | int:
+        start = self.pos
+        if self.text[self.pos] == "-":
+            self.pos += 1
+        while self.pos < self.n and (
+            self.text[self.pos].isalnum() or self.text[self.pos] in ".xX"
+        ):
+            self.pos += 1
+        token = self.text[start : self.pos]
+        try:
+            if token.lower().startswith(("0x", "-0x")):
+                return int(token, 16)
+            if "." in token or "e" in token.lower():
+                return float(token)
+            return int(token)
+        except ValueError:
+            return 0
+
+    def parse_value(self) -> Any:
+        self._skip_ws_and_comments()
+        if self.pos >= self.n:
+            return None
+        ch = self.text[self.pos]
+        if ch == "{":
+            return self.parse_table()
+        if ch in ('"', "'"):
+            return self._read_quoted_string(ch)
+        if ch == "[":
+            eq = self._match_long_bracket_open()
+            if eq is not None:
+                return self._read_long_bracket(eq)
+        if ch.isdigit() or (
+            ch == "-" and self.pos + 1 < self.n and self.text[self.pos + 1].isdigit()
+        ):
+            return self._read_number()
+        if ch.isalpha() or ch == "_":
+            ident = self._read_identifier()
+            if ident == "true":
+                return True
+            if ident == "false":
+                return False
+            if ident == "nil":
+                return None
+            return ident
+        self.pos += 1
+        return None
+
+    def parse_table(self) -> _LuaTable:
+        tbl = _LuaTable()
+        self.pos += 1  # consume '{'
+        while self.pos < self.n:
+            self._skip_ws_and_comments()
+            if self.pos >= self.n:
+                break
+            if self.text[self.pos] == "}":
+                self.pos += 1
+                break
+            if self.text[self.pos] in (",", ";"):
+                self.pos += 1
+                continue
+
+            saved = self.pos
+            # Case 1: [key] = value
+            if self.text[self.pos] == "[":
+                eq = self._match_long_bracket_open()
+                if eq is not None:
+                    val = self._read_long_bracket(eq)
+                    tbl.items.append(val)
+                    continue
+                self.pos += 1
+                key = self.parse_value()
+                self._skip_ws_and_comments()
+                if self.pos < self.n and self.text[self.pos] == "]":
+                    self.pos += 1
+                self._skip_ws_and_comments()
+                if self.pos < self.n and self.text[self.pos] == "=":
+                    self.pos += 1
+                    val = self.parse_value()
+                    tbl.kv[key] = val
+                    continue
+                self.pos = saved
+
+            # Case 2: ident = value
+            if self.text[self.pos].isalpha() or self.text[self.pos] == "_":
+                ident = self._read_identifier()
+                self._skip_ws_and_comments()
+                if self.pos < self.n and self.text[self.pos] == "=":
+                    self.pos += 1
+                    val = self.parse_value()
+                    tbl.kv[ident] = val
+                    continue
+                self.pos = saved
+
+            # Case 3: positional value
+            val = self.parse_value()
+            if val is not None:
+                tbl.items.append(val)
+        return tbl
+
+    def parse_root(self) -> dict[str, Any]:
+        assignments: dict[str, Any] = {}
+        while self.pos < self.n:
+            self._skip_ws_and_comments()
+            if self.pos >= self.n:
+                break
+            ch = self.text[self.pos]
+            if ch.isalpha() or ch == "_":
+                ident = self._read_identifier()
+                self._skip_ws_and_comments()
+                if self.pos < self.n and self.text[self.pos] == "=":
+                    self.pos += 1
+                    assignments[ident] = self.parse_value()
+                    continue
+            self.pos += 1
+        return assignments
+
+
+def _xor_bytes(data: bytes, key: bytes) -> bytes:
+    if not key:
+        return data
+    klen = len(key)
+    out = bytearray(data)
+    for i in range(len(out)):
+        out[i] ^= key[i % klen]
+    return bytes(out)
+
+
+def _unpack_pfs_archive(pfs_path: Path, dest_dir: Path) -> int:
+    """Unpack PF6/PF8 .pfs archive (including optional .pfs.000/.001 multi-volume parts)."""
+    volumes = [pfs_path]
+    # Check for sequential volumes (.pfs.000, .pfs.001, ...) or (.pfs.001 when main is .pfs.000).
+    base_name = pfs_path.name
+    if re.search(r"\.\d{3}$", base_name):
+        stem_part, idx_str = base_name.rsplit(".", 1)
+        idx = int(idx_str) + 1
+        while True:
+            nxt = pfs_path.with_name(f"{stem_part}.{idx:03d}")
+            if not nxt.is_file():
+                break
+            volumes.append(nxt)
+            idx += 1
+    else:
+        idx = 0
+        while True:
+            nxt = pfs_path.with_name(f"{base_name}.{idx:03d}")
+            if not nxt.is_file():
+                break
+            volumes.append(nxt)
+            idx += 1
+
+    header = pfs_path.read_bytes()
+    if len(header) < 11:
+        raise ExtractionError(f"Truncated PFS archive: {pfs_path.name}")
+
+    magic = header[:3]
+    if magic not in (b"pf6", b"pf8"):
+        raise ExtractionError(
+            f"Unsupported PFS version {magic!r} in {pfs_path.name}; unpack externally and pass --from-extracted."
+        )
+
+    try:
+        index_size = struct.unpack_from("<I", header, 3)[0]
+        if 7 + index_size > len(header):
+            raise ExtractionError(f"Corrupt PFS index size in {pfs_path.name}")
+        index_bytes = header[7 : 7 + index_size]
+        xor_key = hashlib.sha1(index_bytes).digest() if magic == b"pf8" else b""
+
+        count = struct.unpack_from("<I", index_bytes, 0)[0]
+        pos = 4
+        entries: list[tuple[str, int, int]] = []
+        for _ in range(count):
+            (name_len,) = struct.unpack_from("<I", index_bytes, pos)
+            pos += 4
+            raw_name = index_bytes[pos : pos + name_len]
+            pos += name_len
+            _reserved, offset, size = struct.unpack_from("<III", index_bytes, pos)
+            pos += 12
+            rel_name = decode_bytes(raw_name).replace("\\", "/").lstrip("/")
+            entries.append((rel_name, offset, size))
+    except (struct.error, IndexError) as exc:
+        raise ExtractionError(f"Failed to parse PFS index in {pfs_path.name}: {exc}") from exc
+
+    volume_sizes = [v.stat().st_size for v in volumes]
+    extracted = 0
+    for rel_name, offset, size in entries:
+        if not rel_name.lower().endswith(_SCRIPT_EXTS):
+            continue
+        safe_rel = Path(*[p for p in rel_name.split("/") if p and p not in (".", "..")])
+        if not safe_rel.parts:
+            continue
+
+        remaining = size
+        cur_offset = offset
+        chunks: list[bytes] = []
+        for vol_path, vol_size in zip(volumes, volume_sizes):
+            if cur_offset >= vol_size:
+                cur_offset -= vol_size
+                continue
+            to_read = min(remaining, vol_size - cur_offset)
+            with vol_path.open("rb") as fh:
+                fh.seek(cur_offset)
+                chunks.append(fh.read(to_read))
+            remaining -= to_read
+            cur_offset = 0
+            if remaining <= 0:
+                break
+
+        if remaining > 0:
+            raise ExtractionError(
+                f"Missing multi-volume data while reading {rel_name} from {pfs_path.name}"
+            )
+
+        payload = _xor_bytes(b"".join(chunks), xor_key)
+        out_path = dest_dir / safe_rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(payload)
+        extracted += 1
+
+    return extracted
+
+
+class ArtemisPlugin(EnginePlugin):
+    engine_id = "artemis"
+    display_name = "Artemis Engine"
+
+    def detect(self, ctx: ScanContext) -> DetectResult | None:
+        pfs_candidates = [
+            ctx.root / rel
+            for rel in ctx.rel_files
+            if rel.lower().endswith(".pfs") or rel.lower().endswith(".pfs.000")
+        ]
+        for pfs in pfs_candidates:
+            magic = ctx.peek_magic(pfs, 4)
+            if magic[:3] in (b"pf8", b"pf6"):
+                return DetectResult(
+                    engine_id=self.engine_id,
+                    display_name=self.display_name,
+                    confidence=0.97,
+                    reason=f"Found Artemis PFS archive ({pfs.name}, {magic[:3].decode('ascii')})",
+                )
+        if pfs_candidates:
+            return DetectResult(
+                engine_id=self.engine_id,
+                display_name=self.display_name,
+                confidence=0.88,
+                reason=f"Found .pfs archive ({pfs_candidates[0].name})",
+            )
+
+        markers = ctx.find_pe_markers([b"Artemis", b"artemis.ini"])
+        if markers:
+            return DetectResult(
+                engine_id=self.engine_id,
+                display_name=self.display_name,
+                confidence=0.80,
+                reason="Found Artemis marker in executable",
+            )
+        return None
+
+    def can_parse_extracted(self, script_dir: Path) -> bool:
+        return any(script_dir.rglob("*.ast"))
+
+    def extract(self, game_dir: Path, work_dir: Path) -> Path:
+        ctx = ScanContext(game_dir)
+        archives = [
+            ctx.root / rel
+            for rel in ctx.rel_files
+            if rel.lower().endswith(".pfs") or rel.lower().endswith(".pfs.000")
+        ]
+        # Prefer .pfs.000 if both foo.pfs.000 and foo.pfs don't duplicate, or process all unique stems.
+        extracted_total = 0
+        for arc in sorted(archives):
+            magic = ctx.peek_magic(arc, 4)[:3]
+            if magic in (b"pf6", b"pf8"):
+                extracted_total += _unpack_pfs_archive(arc, work_dir)
+
+        if extracted_total == 0:
+            # Check for loose .ast files on disk.
+            loose_ast = [ctx.root / rel for rel in ctx.rel_files if rel.lower().endswith(".ast")]
+            if loose_ast:
+                return game_dir
+            raise ExtractionError(
+                f"No .ast scripts extracted from Artemis archives in {game_dir}."
+            )
+        return work_dir
+
+    def parse(self, script_dir: Path) -> ParseResult:
+        ast_files = sorted(script_dir.rglob("*.ast"))
+        if not ast_files:
+            return ParseResult(warnings=[f"No .ast files found in {script_dir}"])
+
+        units: list[ScriptUnit] = []
+        skipped: list[SkippedUnit] = []
+        warnings: list[str] = []
+
+        for ast_path in ast_files:
+            rel = ast_path.relative_to(script_dir).as_posix()
+            extra = is_extra_script(rel)
+            try:
+                content = read_text_file(ast_path)
+                root = _LuaParser(content).parse_root()
+            except Exception as exc:
+                warnings.append(f"Failed parsing {rel}: {exc}")
+                continue
+
+            ast_tbl = root.get("ast")
+            if not isinstance(ast_tbl, _LuaTable):
+                continue
+
+            self._extract_ast_table(ast_tbl, rel, extra, units, skipped)
+
+        return ParseResult(units=units, skipped=skipped, warnings=warnings)
+
+    def _extract_ast_table(
+        self,
+        ast_tbl: _LuaTable,
+        rel: str,
+        extra: bool,
+        units: list[ScriptUnit],
+        skipped: list[SkippedUnit],
+    ) -> None:
+        # Blocks live in kv (block_00000 = {...}) or items.
+        blocks: list[Any] = list(ast_tbl.items) + list(ast_tbl.kv.values())
+        for block in blocks:
+            if not isinstance(block, _LuaTable):
+                continue
+
+            text_val = block.kv.get("text")
+            if isinstance(text_val, _LuaTable):
+                if "ja" in text_val.kv:
+                    self._extract_text_branch(text_val.kv["ja"], rel, extra, units, skipped)
+                    for lang_key, branch in text_val.kv.items():
+                        if isinstance(lang_key, str) and lang_key.lower() in _NON_JA_LANGS:
+                            self._log_non_ja_branch(branch, rel, lang_key.lower(), skipped)
+                else:
+                    self._extract_text_branch(text_val, rel, extra, units, skipped)
+
+            select_val = block.kv.get("select")
+            if isinstance(select_val, _LuaTable):
+                self._extract_select(select_val, rel, extra, units)
+
+            for item in block.items:
+                if isinstance(item, _LuaTable) and item.items and item.items[0] == "select":
+                    self._extract_select(item, rel, extra, units)
+
+    def _extract_text_branch(
+        self,
+        branch: Any,
+        rel: str,
+        extra: bool,
+        units: list[ScriptUnit],
+        skipped: list[SkippedUnit],
+    ) -> None:
+        if not isinstance(branch, _LuaTable):
+            return
+
+        # A branch is either a list of sub-entries ({{name=..., "..."}}), or directly a sub-entry.
+        entries = branch.items if branch.items and all(isinstance(x, _LuaTable) for x in branch.items) else [branch]
+        for entry in entries:
+            if not isinstance(entry, _LuaTable):
+                continue
+            speaker = self._extract_speaker_name(entry.kv.get("name"))
+            if speaker:
+                units.append(
+                    ScriptUnit(
+                        source_file=rel,
+                        kind="speaker",
+                        text=speaker,
+                        speaker=speaker,
+                        is_extra=extra,
+                    )
+                )
+
+            buf: list[str] = []
+            self._collect_inline_text(entry, buf, rel, skipped)
+            joined = "".join(buf).strip()
+            if joined and has_japanese(joined):
+                units.append(
+                    ScriptUnit(
+                        source_file=rel,
+                        kind="dialogue" if speaker else "narration",
+                        text=joined,
+                        speaker=speaker,
+                        is_extra=extra,
+                    )
+                )
+
+    def _extract_speaker_name(self, name_obj: Any) -> str | None:
+        if isinstance(name_obj, str):
+            s = name_obj.strip()
+            return s or None
+        if isinstance(name_obj, _LuaTable):
+            for key in ("ja", "name"):
+                v = name_obj.kv.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            for item in name_obj.items:
+                if isinstance(item, str) and item.strip():
+                    return item.strip()
+        return None
+
+    def _collect_inline_text(
+        self,
+        node: _LuaTable,
+        buf: list[str],
+        rel: str,
+        skipped: list[SkippedUnit],
+    ) -> None:
+        # Inline tags like {"ruby", text="かんじ"} or {"/ruby"} or {"rt2"}
+        if node.items and isinstance(node.items[0], str) and node.items[0] in _IGNORED_INLINE_TAGS:
+            if node.items[0] == "ruby":
+                ruby_txt = node.kv.get("text")
+                if isinstance(ruby_txt, str) and has_japanese(ruby_txt):
+                    skipped.append(
+                        SkippedUnit(source_file=rel, text=ruby_txt, reason="artemis_ruby")
+                    )
+            return
+
+        for item in node.items:
+            if isinstance(item, str):
+                buf.append(item)
+            elif isinstance(item, _LuaTable):
+                self._collect_inline_text(item, buf, rel, skipped)
+
+    def _extract_select(
+        self,
+        select_tbl: _LuaTable,
+        rel: str,
+        extra: bool,
+        units: list[ScriptUnit],
+    ) -> None:
+        target = select_tbl.kv.get("ja", select_tbl)
+        if not isinstance(target, _LuaTable):
+            return
+        for item in target.items:
+            if isinstance(item, str):
+                if item.strip() and has_japanese(item):
+                    units.append(
+                        ScriptUnit(source_file=rel, kind="choice", text=item.strip(), is_extra=extra)
+                    )
+            elif isinstance(item, _LuaTable):
+                for sub in item.items:
+                    if isinstance(sub, str) and sub.strip() and has_japanese(sub):
+                        units.append(
+                            ScriptUnit(
+                                source_file=rel,
+                                kind="choice",
+                                text=sub.strip(),
+                                is_extra=extra,
+                            )
+                        )
+                        break
+                txt = item.kv.get("text")
+                if isinstance(txt, str) and txt.strip() and has_japanese(txt):
+                    units.append(
+                        ScriptUnit(source_file=rel, kind="choice", text=txt.strip(), is_extra=extra)
+                    )
+
+    def _log_non_ja_branch(
+        self,
+        branch: Any,
+        rel: str,
+        lang: str,
+        skipped: list[SkippedUnit],
+    ) -> None:
+        if isinstance(branch, str):
+            if has_japanese(branch):
+                skipped.append(SkippedUnit(rel, branch, f"non_ja_{lang}"))
+            return
+        if isinstance(branch, _LuaTable):
+            for v in branch.items:
+                self._log_non_ja_branch(v, rel, lang, skipped)
+            for k, v in branch.kv.items():
+                if k != "name":
+                    self._log_non_ja_branch(v, rel, lang, skipped)

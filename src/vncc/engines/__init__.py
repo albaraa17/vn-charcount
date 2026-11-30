@@ -24,7 +24,21 @@ def load_builtin_engines() -> None:
     if _BUILTINS_LOADED:
         return
     _BUILTINS_LOADED = True
-    # Engine modules will be imported here as phases are implemented.
+
+    from vncc.engines.artemis import ArtemisPlugin
+    from vncc.engines.kirikiri_kag import KirikiriKagPlugin
+    from vncc.engines.kirikiri_psb import KirikiriPsbPlugin
+    from vncc.engines.siglus import SiglusPlugin
+    from vncc.engines.tyrano import TyranoPlugin
+
+    for plugin in (
+        SiglusPlugin(),
+        ArtemisPlugin(),
+        TyranoPlugin(),
+        KirikiriPsbPlugin(),
+        KirikiriKagPlugin(),
+    ):
+        register_engine(plugin)
 
 
 def get_engine(engine_id: str) -> EnginePlugin:
