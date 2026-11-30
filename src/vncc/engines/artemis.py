@@ -13,6 +13,7 @@ from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import decode_bytes, read_text_file
 from vncc.utils.extra import is_extra_script
+from vncc.utils.parallel import parallel_map_ordered
 from vncc.utils.scan import ScanContext
 
 _SCRIPT_EXTS = (".ast", ".lua")
@@ -486,25 +487,28 @@ class ArtemisPlugin(EnginePlugin):
         if not ast_files:
             return ParseResult(warnings=[f"No .ast files found in {script_dir}"])
 
+        ast_jobs = [
+            (ast_path, (rel := ast_path.relative_to(script_dir).as_posix()), is_extra_script(rel))
+            for ast_path in ast_files
+        ]
+        weights = [ast_path.stat().st_size for ast_path in ast_files]
+        batch_results = parallel_map_ordered(
+            _parse_ast_batch,
+            ast_jobs,
+            weights=weights,
+            min_items=8,
+            min_total_weight=512 * 1024,
+        )
+
         units: list[ScriptUnit] = []
         skipped: list[SkippedUnit] = []
         warnings: list[str] = []
-
-        for ast_path in ast_files:
-            rel = ast_path.relative_to(script_dir).as_posix()
-            extra = is_extra_script(rel)
-            try:
-                content = read_text_file(ast_path)
-                root = _LuaParser(content).parse_root()
-            except Exception as exc:
-                warnings.append(f"Failed parsing {rel}: {exc}")
+        for file_units, file_skipped, warning in batch_results:
+            if warning is not None:
+                warnings.append(warning)
                 continue
-
-            ast_tbl = root.get("ast")
-            if not isinstance(ast_tbl, _LuaTable):
-                continue
-
-            self._extract_ast_table(ast_tbl, rel, extra, units, skipped)
+            units.extend(file_units)
+            skipped.extend(file_skipped)
 
         return ParseResult(units=units, skipped=skipped, warnings=warnings)
 
@@ -727,3 +731,27 @@ class ArtemisPlugin(EnginePlugin):
             for k, v in branch.kv.items():
                 if k != "name":
                     self._log_non_ja_branch(v, rel, lang, skipped)
+
+
+def _parse_ast_batch(
+    batch: list[tuple[Path, str, bool]],
+) -> list[tuple[list[ScriptUnit], list[SkippedUnit], str | None]]:
+    """Parse a batch of Artemis ``.ast`` files in a worker process."""
+    plugin = ArtemisPlugin()
+    results: list[tuple[list[ScriptUnit], list[SkippedUnit], str | None]] = []
+    for ast_path, rel, extra in batch:
+        units: list[ScriptUnit] = []
+        skipped: list[SkippedUnit] = []
+        try:
+            content = read_text_file(ast_path)
+            root = _LuaParser(content).parse_root()
+        except Exception as exc:
+            results.append((units, skipped, f"Failed parsing {rel}: {exc}"))
+            continue
+
+        ast_tbl = root.get("ast")
+        if isinstance(ast_tbl, _LuaTable):
+            plugin._extract_ast_table(ast_tbl, rel, extra, units, skipped)
+        results.append((units, skipped, None))
+    return results
+

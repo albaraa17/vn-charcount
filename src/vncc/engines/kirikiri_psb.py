@@ -28,6 +28,7 @@ from vncc.models import (
     ToolStatus,
 )
 from vncc.utils.extra import is_extra_script
+from vncc.utils.parallel import parallel_map_ordered
 from vncc.utils.scan import ScanContext
 from vncc.utils.subprocess import find_tool, run_tool
 
@@ -414,14 +415,27 @@ class KirikiriPsbPlugin(EnginePlugin):
                 parsed_any = True
                 self._parse_psb_dict(data, rel, extra, units, skipped)
 
-        for scn in scn_files:
-            rel = scn.relative_to(script_dir).as_posix()
-            extra = is_extra_script(rel)
-            try:
-                data = parse_psb_bytes(scn.read_bytes(), text_only=True)
-                parsed_any = True
-                self._parse_psb_dict(data, rel, extra, units, skipped)
-            except ExtractionError as exc:
+        if scn_files:
+            scn_jobs = [
+                (scn, (rel := scn.relative_to(script_dir).as_posix()), is_extra_script(rel))
+                for scn in scn_files
+            ]
+            weights = [scn.stat().st_size for scn in scn_files]
+            scn_results = parallel_map_ordered(
+                _parse_scn_batch,
+                scn_jobs,
+                weights=weights,
+                min_items=8,
+                min_total_weight=512 * 1024,
+            )
+            for (scn, rel, extra), (ok, file_units, file_skipped, err) in zip(
+                scn_jobs, scn_results, strict=True
+            ):
+                if ok:
+                    parsed_any = True
+                    units.extend(file_units)
+                    skipped.extend(file_skipped)
+                    continue
                 psb_tool = find_tool("PsbDecompile")
                 if psb_tool:
                     res = run_tool([psb_tool, str(scn)], cwd=scn.parent)
@@ -435,7 +449,7 @@ class KirikiriPsbPlugin(EnginePlugin):
                                 continue
                         except (OSError, json.JSONDecodeError):
                             pass
-                warnings.append(f"{rel}: {exc}")
+                warnings.append(f"{rel}: {err}")
 
         if not parsed_any and warnings:
             raise ExtractionError(warnings[0])
@@ -524,3 +538,22 @@ class KirikiriPsbPlugin(EnginePlugin):
                                 source_file=rel, kind="choice", text=txt, is_extra=extra
                             )
                         )
+
+
+def _parse_scn_batch(
+    batch: list[tuple[Path, str, bool]],
+) -> list[tuple[bool, list[ScriptUnit], list[SkippedUnit], str | None]]:
+    """Parse a batch of Kirikiri PSB ``.scn`` files in a worker process."""
+    plugin = KirikiriPsbPlugin()
+    results: list[tuple[bool, list[ScriptUnit], list[SkippedUnit], str | None]] = []
+    for scn, rel, extra in batch:
+        units: list[ScriptUnit] = []
+        skipped: list[SkippedUnit] = []
+        try:
+            data = parse_psb_bytes(scn.read_bytes(), text_only=True)
+            plugin._parse_psb_dict(data, rel, extra, units, skipped)
+            results.append((True, units, skipped, None))
+        except ExtractionError as exc:
+            results.append((False, units, skipped, str(exc)))
+    return results
+

@@ -10,6 +10,7 @@ from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import decode_bytes
 from vncc.utils.extra import is_extra_script
+from vncc.utils.parallel import parallel_map_ordered
 from vncc.utils.scan import ScanContext
 
 _ARC_V1_MAGIC = b"PackFile    "
@@ -293,6 +294,8 @@ def _unpack_bgi_arc(arc_path: Path, dest_dir: Path) -> int:
 
             table_bytes = fh.read(count * entry_size)
             extracted = 0
+            dsc_jobs: list[tuple[bytes, Path]] = []
+            dsc_bytes = 0
             for i in range(count):
                 pos = i * entry_size
                 raw_name = table_bytes[pos : pos + name_len].split(b"\x00", 1)[0]
@@ -311,18 +314,23 @@ def _unpack_bgi_arc(arc_path: Path, dest_dir: Path) -> int:
                 if head.startswith(b"bw\x00") or (len(head) >= 8 and head[4:8] == b"bw  "):
                     continue
 
+                safe_parts = [p for p in name.split("/") if p and p not in (".", "..")]
+                if not safe_parts:
+                    continue
+                out_path = dest_dir / Path(*safe_parts)
+
                 if head.startswith(_SCRIPT_MAGIC):
                     payload = head + fh.read(size - len(head))
                 elif head.startswith(_DSC_MAGIC):
                     if size > 4 * 1024 * 1024:
                         continue
                     raw_dsc = head + fh.read(size - len(head))
-                    try:
-                        payload = _decompress_bgi_dsc(raw_dsc, require_prefix=_SCRIPT_MAGIC)
-                    except ExtractionError:
-                        continue
-                    if not payload.startswith(_SCRIPT_MAGIC):
-                        continue
+                    dsc_jobs.append((raw_dsc, out_path))
+                    dsc_bytes += len(raw_dsc)
+                    if dsc_bytes >= 64 * 1024 * 1024:
+                        extracted += _flush_dsc_jobs(dsc_jobs)
+                        dsc_bytes = 0
+                    continue
                 else:
                     if size > 4 * 1024 * 1024:
                         continue
@@ -330,13 +338,10 @@ def _unpack_bgi_arc(arc_path: Path, dest_dir: Path) -> int:
                     if not _looks_like_headerless_bgi_script(payload):
                         continue
 
-                safe_parts = [p for p in name.split("/") if p and p not in (".", "..")]
-                if not safe_parts:
-                    continue
-                out_path = dest_dir / Path(*safe_parts)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_bytes(payload)
                 extracted += 1
+            extracted += _flush_dsc_jobs(dsc_jobs)
             return extracted
         except struct.error as exc:
             raise ExtractionError(f"Failed parsing BGI archive {arc_path.name}: {exc}") from exc
@@ -549,8 +554,72 @@ class BgiPlugin(EnginePlugin):
         if not script_files:
             return ParseResult(warnings=[f"No BGI script files found in {script_dir}"])
 
-        for p in script_files:
-            rel = p.relative_to(script_dir).as_posix()
-            _parse_bgi_script(p.read_bytes(), rel, units, skipped, warnings)
+        script_jobs = [(p, p.relative_to(script_dir).as_posix()) for p in script_files]
+        weights = [p.stat().st_size for p in script_files]
+        batch_results = parallel_map_ordered(
+            _parse_bgi_batch,
+            script_jobs,
+            weights=weights,
+            min_items=8,
+            min_total_weight=256 * 1024,
+        )
+
+        for file_units, file_skipped, file_warnings in batch_results:
+            units.extend(file_units)
+            skipped.extend(file_skipped)
+            warnings.extend(file_warnings)
 
         return ParseResult(units=units, skipped=skipped, warnings=warnings)
+
+
+def _decompress_bgi_dsc_batch(batch: list[bytes]) -> list[bytes | None]:
+    """Decompress a batch of BGI DSC 1.00 script blobs in a worker process."""
+    results: list[bytes | None] = []
+    for raw_dsc in batch:
+        try:
+            payload = _decompress_bgi_dsc(raw_dsc, require_prefix=_SCRIPT_MAGIC)
+        except ExtractionError:
+            results.append(None)
+            continue
+        if not payload.startswith(_SCRIPT_MAGIC):
+            results.append(None)
+            continue
+        results.append(payload)
+    return results
+
+
+def _flush_dsc_jobs(dsc_jobs: list[tuple[bytes, Path]]) -> int:
+    if not dsc_jobs:
+        return 0
+    raw_blobs = [raw for raw, _ in dsc_jobs]
+    weights = [len(raw) for raw in raw_blobs]
+    results = parallel_map_ordered(
+        _decompress_bgi_dsc_batch,
+        raw_blobs,
+        weights=weights,
+        min_items=8,
+        min_total_weight=256 * 1024,
+    )
+    written = 0
+    for (_, out_path), payload in zip(dsc_jobs, results, strict=True):
+        if payload is None:
+            continue
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(payload)
+        written += 1
+    dsc_jobs.clear()
+    return written
+
+
+def _parse_bgi_batch(
+    batch: list[tuple[Path, str]],
+) -> list[tuple[list[ScriptUnit], list[SkippedUnit], list[str]]]:
+    """Parse a batch of BGI script files in a worker process."""
+    results: list[tuple[list[ScriptUnit], list[SkippedUnit], list[str]]] = []
+    for path, rel in batch:
+        units: list[ScriptUnit] = []
+        skipped: list[SkippedUnit] = []
+        warnings: list[str] = []
+        _parse_bgi_script(path.read_bytes(), rel, units, skipped, warnings)
+        results.append((units, skipped, warnings))
+    return results
