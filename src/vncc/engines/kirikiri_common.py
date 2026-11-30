@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import struct
 import zlib
 
 from vncc.models import ExtractionError
+from vncc.utils.encoding import decode_bytes
 from vncc.utils.scan import ScanContext
 
 _XP3_MAGIC = b"XP3\r\n \n\x1a\x8b\x67\x01"
+_PATCH_NUM_RE = re.compile(r"^patch\d*\.xp3$", re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -150,10 +153,45 @@ def xp3_list_names(xp3_path: Path) -> list[str]:
         return []
 
 
+def sort_xp3_archives(xp3s: list[Path]) -> list[Path]:
+    """Order XP3 archives so base packs come first and patch packs overwrite them."""
+
+    def _key(p: Path) -> tuple[int, str]:
+        low = p.name.lower()
+        if _PATCH_NUM_RE.match(low):
+            return (1, low)
+        if low.startswith("patch"):
+            return (2, low)
+        return (0, low)
+
+    return sorted(xp3s, key=_key)
+
+
+def _looks_like_valid_script(name: str, payload: bytes) -> bool:
+    low = name.lower()
+    if low.endswith(".scn"):
+        return payload.startswith((b"PSB\x00", b"mdf\x00"))
+    if low.endswith((".ks", ".tjs", ".txt", ".json")):
+        if not payload:
+            return True
+        sample = decode_bytes(payload[:4096])
+        if not sample:
+            return True
+        bad = sum(
+            1
+            for ch in sample
+            if (ord(ch) < 32 and ch not in "\t\r\n\x0c") or ch == "\ufffd"
+        )
+        return (bad / len(sample)) < 0.05
+    return True
+
+
 def extract_xp3_scripts(
     xp3_path: Path,
     dest_dir: Path,
     extensions: tuple[str, ...],
+    *,
+    seen_by_basename: dict[str, Path] | None = None,
 ) -> tuple[int, int]:
     """Extract matching script files from an unencrypted XP3 archive.
 
@@ -168,9 +206,6 @@ def extract_xp3_scripts(
             low = entry.name.lower()
             if not low.endswith(extensions):
                 continue
-            if entry.flags & 0x80000000:
-                encrypted += 1
-                continue
 
             safe_parts = [p for p in entry.name.split("/") if p and p not in (".", "..")]
             if not safe_parts:
@@ -184,15 +219,34 @@ def extract_xp3_scripts(
                     if seg.compressed:
                         raw = zlib.decompress(raw)
                     chunks.append(raw)
-            except (OSError, zlib.error) as exc:
+            except zlib.error as exc:
+                if entry.flags & 0x80000000:
+                    encrypted += 1
+                    continue
                 raise ExtractionError(
                     f"Failed decompressing {entry.name} in {xp3_path.name}: {exc}. "
                     "This XP3 may use cxdec/custom encryption—unpack with GARbro or KrkrExtract and use --from-extracted."
                 ) from exc
+            except OSError as exc:
+                raise ExtractionError(
+                    f"Failed reading {entry.name} in {xp3_path.name}: {exc}."
+                ) from exc
+
+            payload = b"".join(chunks)
+            if not _looks_like_valid_script(entry.name, payload):
+                encrypted += 1
+                continue
 
             out_path = dest_dir / Path(*safe_parts)
+            if seen_by_basename is not None:
+                base_key = Path(entry.name).name.lower()
+                prev = seen_by_basename.get(base_key)
+                if prev is not None and prev != out_path and prev.exists():
+                    prev.unlink()
+                seen_by_basename[base_key] = out_path
+
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(b"".join(chunks))
+            out_path.write_bytes(payload)
             extracted += 1
 
     return extracted, encrypted

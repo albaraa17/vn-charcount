@@ -39,9 +39,9 @@ class CounterTests(unittest.TestCase):
     def test_count_profiles(self) -> None:
         sample = "「こんにちは、世界！」"
         self.assertEqual(count_chars_in_text(sample, profile="default"), 7)
-        self.assertEqual(count_chars_in_text("HP100回復", profile="default"), 2)
+        self.assertEqual(count_chars_in_text("HP100回復", profile="default"), 7)
         self.assertEqual(
-            count_chars_in_text("HP100回復", profile="default", include_alnum=True), 7
+            count_chars_in_text("HP100回復", profile="default", include_alnum=False), 2
         )
         self.assertEqual(count_chars_in_text(sample, profile="raw"), 11)
 

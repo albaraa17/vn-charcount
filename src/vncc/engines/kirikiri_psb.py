@@ -1,4 +1,4 @@
-"""Kirikiri PSB / FreeMote (.scn / .scn.json) plugin."""
+"""Kirikiri PSB / FreeMote (.scn / mdf / .scn.json) plugin."""
 
 from __future__ import annotations
 
@@ -6,13 +6,16 @@ import json
 from pathlib import Path
 import re
 import shutil
+import struct
 from typing import Any
+import zlib
 
 from vncc.counter import has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.engines.kirikiri_common import (
     extract_xp3_scripts,
     find_kirikiri_warnings,
+    sort_xp3_archives,
     xp3_list_names,
 )
 from vncc.models import (
@@ -28,7 +31,136 @@ from vncc.utils.scan import ScanContext
 from vncc.utils.subprocess import find_tool, run_tool
 
 _EMOTE_CTRL_RE = re.compile(r"%[^;\s]*;")
-_NON_JA_LANG_HINTS = frozenset({"en", "english", "cn", "zh", "tw", "ko", "korean"})
+
+
+def _read_psb_int_array(buf: bytes, pos: int) -> tuple[list[int], int]:
+    if pos >= len(buf):
+        raise ExtractionError("Unexpected EOF reading PSB int array")
+    t = buf[pos]
+    if not (0x0D <= t <= 0x10):
+        raise ExtractionError(f"Invalid PSB int-array count tag {t:#x} at offset {pos}")
+    pos += 1
+    cnt_len = t - 0x0C
+    cnt = int.from_bytes(buf[pos : pos + cnt_len], "little", signed=False)
+    pos += cnt_len
+    if pos >= len(buf):
+        raise ExtractionError("Unexpected EOF reading PSB int-array element width")
+    et = buf[pos]
+    if not (0x0D <= et <= 0x10):
+        raise ExtractionError(f"Invalid PSB int-array element tag {et:#x} at offset {pos}")
+    pos += 1
+    elen = et - 0x0C
+    end = pos + cnt * elen
+    if end > len(buf):
+        raise ExtractionError("PSB int-array extends past end of buffer")
+    arr = [
+        int.from_bytes(buf[pos + i * elen : pos + (i + 1) * elen], "little", signed=False)
+        for i in range(cnt)
+    ]
+    return arr, end
+
+
+def parse_psb_bytes(data: bytes) -> dict[str, Any]:
+    """Decode an unencrypted binary PSB (.scn / mdf-wrapped PSB) into a Python dict."""
+    try:
+        if data[:4] == b"mdf\x00":
+            if len(data) < 8:
+                raise ExtractionError("Truncated mdf PSB header")
+            _uncomp_size = struct.unpack_from("<I", data, 4)[0]
+            data = zlib.decompress(data[8:])
+
+        if len(data) < 40 or data[:4] != b"PSB\x00":
+            raise ExtractionError("Not a valid PSB\\0 binary file")
+
+        (
+            _magic,
+            _version,
+            encrypt,
+            _header_len,
+            off_names,
+            off_strs,
+            off_strs_data,
+            _off_co,
+            _off_cl,
+            _off_cd,
+            off_entries,
+        ) = struct.unpack_from("<4sHHIIIIIIII", data, 0)
+
+        if encrypt != 0:
+            raise ExtractionError(
+                "PSB file is internally encrypted; decompile with FreeMote/PsbDecompile and pass --from-extracted."
+            )
+
+        offsets, p1 = _read_psb_int_array(data, off_names)
+        tree, p2 = _read_psb_int_array(data, p1)
+        tails, _ = _read_psb_int_array(data, p2)
+
+        names: list[str] = []
+        for t_idx in tails:
+            chars: list[int] = []
+            cur = t_idx
+            while cur != 0:
+                par = tree[cur]
+                chars.append(cur - offsets[par])
+                cur = par
+            chars.reverse()
+            names.append(bytes(chars).rstrip(b"\x00").decode("utf-8", errors="replace"))
+
+        str_offs, _ = _read_psb_int_array(data, off_strs)
+
+        def _get_str(idx: int) -> str:
+            o = off_strs_data + str_offs[idx]
+            end = data.find(b"\x00", o)
+            if end == -1:
+                end = len(data)
+            return data[o:end].decode("utf-8", errors="replace")
+
+        def _decode_val(pos: int) -> Any:
+            t = data[pos]
+            pos += 1
+            if t == 0x01:
+                return None
+            if t == 0x02:
+                return False
+            if t == 0x03:
+                return True
+            if t == 0x04:
+                return 0
+            if 0x05 <= t <= 0x0C:
+                n = t - 0x04
+                return int.from_bytes(data[pos : pos + n], "little", signed=True)
+            if 0x0D <= t <= 0x10:
+                arr, _ = _read_psb_int_array(data, pos - 1)
+                return arr
+            if 0x11 <= t <= 0x14:
+                return None
+            if 0x15 <= t <= 0x18:
+                n = t - 0x14
+                idx = int.from_bytes(data[pos : pos + n], "little", signed=False)
+                return _get_str(idx)
+            if 0x19 <= t <= 0x1C:
+                return None
+            if t == 0x1D:
+                return 0.0
+            if t == 0x1E:
+                return struct.unpack_from("<f", data, pos)[0]
+            if t == 0x1F:
+                return struct.unpack_from("<d", data, pos)[0]
+            if t == 0x20:
+                item_offs, base = _read_psb_int_array(data, pos)
+                return [_decode_val(base + o) for o in item_offs]
+            if t == 0x21:
+                k_ids, p_v = _read_psb_int_array(data, pos)
+                v_offs, base = _read_psb_int_array(data, p_v)
+                return {names[k]: _decode_val(base + o) for k, o in zip(k_ids, v_offs)}
+            raise ExtractionError(f"Unsupported PSB value tag {t:#x} at offset {pos - 1}")
+
+        root = _decode_val(off_entries)
+        if not isinstance(root, dict):
+            raise ExtractionError("PSB root entry is not an object dictionary")
+        return root
+    except (IndexError, struct.error, zlib.error) as exc:
+        raise ExtractionError(f"Failed decoding binary PSB data: {exc}") from exc
 
 
 def _clean_psb_text(text: str) -> str:
@@ -67,7 +199,6 @@ def _extract_ja_line(raw: Any) -> tuple[str | None, str | None]:
         if isinstance(first, str):
             return None, _clean_psb_text(first)
         if isinstance(first, list):
-            # Format: [[speaker_or_null, text, ...], [en_speaker, en_text], ...]
             spk_override = _extract_speaker_str(first[0]) if len(first) >= 1 else None
             if len(first) >= 2 and isinstance(first[1], str):
                 return spk_override, _clean_psb_text(first[1])
@@ -125,7 +256,7 @@ class KirikiriPsbPlugin(EnginePlugin):
                 name="PsbDecompile",
                 available=path is not None,
                 path=path,
-                note="Optional FreeMote tool to decompile binary .scn to .scn.json.",
+                note="Only needed for internally-encrypted PSB files (standard PSB\\0/mdf\\0 is parsed natively).",
             )
         ]
 
@@ -139,17 +270,28 @@ class KirikiriPsbPlugin(EnginePlugin):
                 shutil.copy2(src, dst)
             return work_dir
 
-        xp3s = ctx.find_by_ext(".xp3")
+        xp3s = sort_xp3_archives(ctx.find_by_ext(".xp3"))
         extracted_count = 0
         encrypted_count = 0
-        for xp3 in sorted(xp3s):
-            ext, enc = extract_xp3_scripts(xp3, work_dir, (".scn", ".scn.json", ".psb.json"))
+        seen_by_basename: dict[str, Path] = {}
+
+        for xp3 in xp3s:
+            ext, enc = extract_xp3_scripts(
+                xp3,
+                work_dir,
+                (".scn", ".scn.json", ".psb.json"),
+                seen_by_basename=seen_by_basename,
+            )
             extracted_count += ext
             encrypted_count += enc
 
-        loose_scns = ctx.find_by_ext(".scn")
-        for scn in loose_scns:
+        for scn in ctx.find_by_ext(".scn"):
+            base_key = scn.name.lower()
             dst = work_dir / scn.relative_to(ctx.root)
+            prev = seen_by_basename.get(base_key)
+            if prev is not None and prev != dst and prev.exists():
+                prev.unlink()
+            seen_by_basename[base_key] = dst
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(scn, dst)
             extracted_count += 1
@@ -162,22 +304,6 @@ class KirikiriPsbPlugin(EnginePlugin):
                 )
             raise ExtractionError(f"No .scn / .scn.json scripts found in {game_dir}.")
 
-        if any(work_dir.rglob("*.scn.json")) or any(work_dir.rglob("*.psb.json")):
-            return work_dir
-
-        psb_tool = find_tool("PsbDecompile")
-        if not psb_tool:
-            raise ExtractionError(
-                "Extracted binary .scn files, but `PsbDecompile` (FreeMote) was not found on PATH. "
-                "Decompile .scn files to .scn.json using FreeMote/PsbDecompile and pass --from-extracted."
-            )
-
-        for scn in sorted(work_dir.rglob("*.scn")):
-            res = run_tool([psb_tool, str(scn)], cwd=scn.parent)
-            if res.returncode != 0:
-                raise ExtractionError(
-                    f"PsbDecompile failed on {scn.name}: {(res.stderr or res.stdout).strip()}"
-                )
         return work_dir
 
     def parse(self, script_dir: Path) -> ParseResult:
@@ -186,29 +312,25 @@ class KirikiriPsbPlugin(EnginePlugin):
             for p in list(script_dir.rglob("*.scn.json")) + list(script_dir.rglob("*.psb.json"))
             if not p.name.lower().endswith(".resx.json")
         )
-        if not json_files:
-            if any(script_dir.rglob("*.scn")):
-                psb_tool = find_tool("PsbDecompile")
-                if not psb_tool:
-                    raise ExtractionError(
-                        "Found binary .scn files without .scn.json and `PsbDecompile` is missing from PATH. "
-                        "Decompile with FreeMote first and pass --from-extracted."
-                    )
-                for scn in sorted(script_dir.rglob("*.scn")):
-                    run_tool([psb_tool, str(scn)], cwd=scn.parent)
-                json_files = sorted(
-                    p
-                    for p in list(script_dir.rglob("*.scn.json"))
-                    + list(script_dir.rglob("*.psb.json"))
-                    if not p.name.lower().endswith(".resx.json")
-                )
+        json_stems = {
+            (
+                p.parent / p.name[:-5]
+                if p.name.lower().endswith(".scn.json")
+                else p.parent / f"{p.name[:-9]}.scn"
+            ).resolve()
+            for p in json_files
+        }
+        scn_files = sorted(
+            p for p in script_dir.rglob("*.scn") if p.resolve() not in json_stems
+        )
 
-        if not json_files:
-            return ParseResult(warnings=[f"No .scn.json / .psb.json files found in {script_dir}"])
+        if not json_files and not scn_files:
+            return ParseResult(warnings=[f"No .scn.json / .psb.json / .scn files found in {script_dir}"])
 
         units: list[ScriptUnit] = []
         skipped: list[SkippedUnit] = []
         warnings: list[str] = []
+        parsed_any = False
 
         for jf in json_files:
             rel = jf.relative_to(script_dir).as_posix()
@@ -218,19 +340,54 @@ class KirikiriPsbPlugin(EnginePlugin):
             except (OSError, json.JSONDecodeError) as exc:
                 warnings.append(f"Failed reading {rel}: {exc}")
                 continue
-            if not isinstance(data, dict):
-                continue
+            if isinstance(data, dict):
+                parsed_any = True
+                self._parse_psb_dict(data, rel, extra, units, skipped)
 
-            scenes = data.get("scenes")
-            if not isinstance(scenes, list):
-                scenes = [data]
+        for scn in scn_files:
+            rel = scn.relative_to(script_dir).as_posix()
+            extra = is_extra_script(rel)
+            try:
+                data = parse_psb_bytes(scn.read_bytes())
+                parsed_any = True
+                self._parse_psb_dict(data, rel, extra, units, skipped)
+            except ExtractionError as exc:
+                psb_tool = find_tool("PsbDecompile")
+                if psb_tool:
+                    res = run_tool([psb_tool, str(scn)], cwd=scn.parent)
+                    out_json = scn.with_name(f"{scn.name}.json")
+                    if res.returncode == 0 and out_json.is_file():
+                        try:
+                            data = json.loads(out_json.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(data, dict):
+                                parsed_any = True
+                                self._parse_psb_dict(data, rel, extra, units, skipped)
+                                continue
+                        except (OSError, json.JSONDecodeError):
+                            pass
+                warnings.append(f"{rel}: {exc}")
 
-            for scene in scenes:
-                if not isinstance(scene, dict):
-                    continue
-                self._parse_scene(scene, rel, extra, units, skipped)
+        if not parsed_any and warnings:
+            raise ExtractionError(warnings[0])
 
         return ParseResult(units=units, skipped=skipped, warnings=warnings)
+
+    def _parse_psb_dict(
+        self,
+        data: dict[str, Any],
+        rel: str,
+        extra: bool,
+        units: list[ScriptUnit],
+        skipped: list[SkippedUnit],
+    ) -> None:
+        scenes = data.get("scenes")
+        if not isinstance(scenes, list):
+            scenes = [data]
+
+        for scene in scenes:
+            if not isinstance(scene, dict):
+                continue
+            self._parse_scene(scene, rel, extra, units, skipped)
 
     def _parse_scene(
         self,

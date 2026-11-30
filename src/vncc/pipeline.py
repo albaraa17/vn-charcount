@@ -18,7 +18,7 @@ def run_count(
     from_extracted: bool = False,
     profile: CountProfile = "default",
     include_extra: bool = False,
-    include_alnum: bool = False,
+    include_alnum: bool = True,
     sample_size: int = 0,
     keep_extracted: Path | None = None,
 ) -> CountReport:

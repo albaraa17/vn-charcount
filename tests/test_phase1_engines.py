@@ -113,6 +113,160 @@ def _build_xp3(files: dict[str, bytes], *, encrypted_flag: bool = False) -> byte
     return header + b"".join(payload_blobs) + index_block
 
 
+def _encode_psb_int_array(vals: list[int]) -> bytes:
+    max_v = max(vals, default=0)
+    elen = 1 if max_v <= 0xFF else (2 if max_v <= 0xFFFF else 4)
+    etag = {1: 0x0D, 2: 0x0E, 4: 0x10}[elen]
+    cnt = len(vals)
+    clen = 1 if cnt <= 0xFF else (2 if cnt <= 0xFFFF else 4)
+    ctag = {1: 0x0D, 2: 0x0E, 4: 0x10}[clen]
+    out = bytearray()
+    out.append(ctag)
+    out.extend(cnt.to_bytes(clen, "little"))
+    out.append(etag)
+    out.extend(b"".join(v.to_bytes(elen, "little") for v in vals))
+    return bytes(out)
+
+
+def _build_psb_v2(obj: dict) -> bytes:
+    """Build a valid binary PSB v2 payload with a real double-array trie."""
+    names_set: list[str] = []
+    strings_list: list[str] = []
+
+    def _collect(v):
+        if isinstance(v, str):
+            if v not in strings_list:
+                strings_list.append(v)
+        elif isinstance(v, list):
+            for x in v:
+                _collect(x)
+        elif isinstance(v, dict):
+            for k, val in v.items():
+                if k not in names_set:
+                    names_set.append(k)
+                _collect(val)
+
+    _collect(obj)
+    names_sorted = sorted(names_set)
+    name_to_id = {k: i for i, k in enumerate(names_sorted)}
+
+    # Build prefix trie over UTF-8 NUL-terminated keys
+    trie_nodes: list[dict[int, int]] = [{}]
+    key_tails: dict[str, int] = {}
+    for k in names_sorted:
+        cur = 0
+        for b in k.encode("utf-8") + b"\x00":
+            if b not in trie_nodes[cur]:
+                nxt = len(trie_nodes)
+                trie_nodes.append({})
+                trie_nodes[cur][b] = nxt
+            cur = trie_nodes[cur][b]
+        key_tails[k] = cur
+
+    # Assign double-array slots
+    used: set[int] = {0}
+    node_to_slot: dict[int, int] = {0: 0}
+    offsets_map: dict[int, int] = {}
+    tree_map: dict[int, int] = {0: 0}
+
+    def _alloc(nid: int) -> None:
+        children = trie_nodes[nid]
+        if not children:
+            offsets_map[node_to_slot[nid]] = 0
+            return
+        base = 1
+        while any((base + b) in used for b in children):
+            base += 1
+        parent_slot = node_to_slot[nid]
+        offsets_map[parent_slot] = base
+        for b, child_id in children.items():
+            cslot = base + b
+            used.add(cslot)
+            node_to_slot[child_id] = cslot
+            tree_map[cslot] = parent_slot
+        for child_id in children.values():
+            _alloc(child_id)
+
+    _alloc(0)
+    max_slot = max(used) + 1
+    offsets = [offsets_map.get(i, 0) for i in range(max_slot)]
+    tree = [tree_map.get(i, 0) for i in range(max_slot)]
+    tails = [node_to_slot[key_tails[k]] for k in names_sorted]
+
+    names_blob = (
+        _encode_psb_int_array(offsets)
+        + _encode_psb_int_array(tree)
+        + _encode_psb_int_array(tails)
+    )
+
+    str_data = bytearray()
+    str_offs: list[int] = []
+    for s in strings_list:
+        str_offs.append(len(str_data))
+        str_data.extend(s.encode("utf-8") + b"\x00")
+    strs_blob = _encode_psb_int_array(str_offs)
+
+    def _encode_val(v) -> bytes:
+        if v is None:
+            return b"\x01"
+        if isinstance(v, bool):
+            return b"\x03" if v else b"\x02"
+        if isinstance(v, int):
+            if v == 0:
+                return b"\x04"
+            return b"\x08" + v.to_bytes(4, "little", signed=True)
+        if isinstance(v, str):
+            idx = strings_list.index(v)
+            return b"\x16" + idx.to_bytes(2, "little")
+        if isinstance(v, list):
+            item_blobs = [_encode_val(x) for x in v]
+            ioffs = []
+            cur_o = 0
+            for ib in item_blobs:
+                ioffs.append(cur_o)
+                cur_o += len(ib)
+            return b"\x20" + _encode_psb_int_array(ioffs) + b"".join(item_blobs)
+        if isinstance(v, dict):
+            items = sorted(v.items(), key=lambda kv: name_to_id[kv[0]])
+            k_ids = [name_to_id[k] for k, _ in items]
+            val_blobs = [_encode_val(val) for _, val in items]
+            voffs = []
+            cur_o = 0
+            for vb in val_blobs:
+                voffs.append(cur_o)
+                cur_o += len(vb)
+            return (
+                b"\x21"
+                + _encode_psb_int_array(k_ids)
+                + _encode_psb_int_array(voffs)
+                + b"".join(val_blobs)
+            )
+        raise TypeError(type(v))
+
+    entries_blob = _encode_val(obj)
+    off_names = 40
+    off_entries = off_names + len(names_blob)
+    off_strs = off_entries + len(entries_blob)
+    off_strs_data = off_strs + len(strs_blob)
+    off_end = off_strs_data + len(str_data)
+
+    hdr = struct.pack(
+        "<4sHHIIIIIIII",
+        b"PSB\x00",
+        2,
+        0,
+        0,
+        off_names,
+        off_strs,
+        off_strs_data,
+        off_end,
+        off_end,
+        off_end,
+        off_entries,
+    )
+    return hdr + names_blob + entries_blob + strs_blob + bytes(str_data)
+
+
 class Phase1EngineTests(unittest.TestCase):
     def test_siglus_dat_csv_and_ss(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,14 +432,74 @@ ast = {
             self.assertEqual(rep.choice_chars, 5)
             self.assertEqual(rep.skipped_jp_count, 1)  # @bg storage="黒"
 
-            # Encrypted XP3 should raise actionable ExtractionError
+            # Protected flag (0x80000000) with unencrypted valid payload should succeed
+            prot_dir = root / "protected_unencrypted"
+            prot_dir.mkdir()
+            (prot_dir / "data.xp3").write_bytes(
+                _build_xp3({"scenario/ch01.ks": ks.encode("cp932")}, encrypted_flag=True)
+            )
+            rep_prot = run_count(prot_dir, engine_id="kirikiri_kag")
+            self.assertEqual(rep_prot.total_chars, 9)
+
+            # Patch override (patch.xp3 overrides data.xp3 without double-counting)
+            patch_dir = root / "patched_game"
+            patch_dir.mkdir()
+            (patch_dir / "data.xp3").write_bytes(
+                _build_xp3({"scenario/ch01.ks": ks.encode("cp932")}, encrypted_flag=True)
+            )
+            patched_ks = "*start\n「更新！」\n"
+            (patch_dir / "patch.xp3").write_bytes(
+                _build_xp3({"ch01.ks": patched_ks.encode("cp932")}, encrypted_flag=True)
+            )
+            rep_patch = run_count(patch_dir, engine_id="kirikiri_kag")
+            self.assertEqual(rep_patch.total_chars, 2)  # 更新 only, not 9+2
+
+            # Genuinely encrypted/garbled XP3 payload should raise actionable ExtractionError
             enc_dir = root / "encrypted_game"
             enc_dir.mkdir()
+            garbled = bytes((i * 73 + 19) & 0xFF for i in range(256))
             (enc_dir / "data.xp3").write_bytes(
-                _build_xp3({"scenario/ch01.ks": ks.encode("cp932")}, encrypted_flag=True)
+                _build_xp3({"scenario/ch01.ks": garbled}, encrypted_flag=True)
             )
             with self.assertRaises(ExtractionError):
                 run_count(enc_dir, engine_id="kirikiri_kag")
+
+    def test_kirikiri_psb_binary_and_mdf_native(self) -> None:
+        psb_obj = {
+            "scenes": [
+                {
+                    "texts": [
+                        ["ありす", None, "「おはよう、２ＤＫ！」"],
+                        [None, None, "青い空。"],
+                    ],
+                    "selects": [
+                        {"text": "外に出る"},
+                    ],
+                }
+            ]
+        }
+        psb_raw = _build_psb_v2(psb_obj)
+        mdf_raw = b"mdf\x00" + struct.pack("<I", len(psb_raw)) + zlib.compress(psb_raw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Test XP3 containing protected-flag PSB + patch.xp3 override with mdf
+            (root / "data.xp3").write_bytes(
+                _build_xp3({"scn/ch01.scn": psb_raw}, encrypted_flag=True)
+            )
+            (root / "patch.xp3").write_bytes(
+                _build_xp3({"ch01.scn": mdf_raw}, encrypted_flag=True)
+            )
+            det = detect_engines(root)
+            self.assertEqual(det[0].engine_id, "kirikiri_psb")
+
+            rep = run_count(root)
+            self.assertEqual(rep.engine_id, "kirikiri_psb")
+            # おはよう２ＤＫ (7) + 青い空 (3) + 外に出る (4) = 14 (no duplicate from data+patch)
+            self.assertEqual(rep.total_chars, 14)
+            self.assertEqual(rep.dialogue_chars, 7)
+            self.assertEqual(rep.narration_chars, 3)
+            self.assertEqual(rep.choice_chars, 4)
 
     def test_kirikiri_psb_scn_json(self) -> None:
         scn_json = {

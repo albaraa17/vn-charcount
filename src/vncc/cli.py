@@ -150,9 +150,9 @@ def count(
         help="Include scripts flagged as extra/omake/debug/system in total_chars.",
     ),
     include_alnum: bool = typer.Option(
-        False,
-        "--include-alnum",
-        help="Also count ASCII/fullwidth letters and digits.",
+        True,
+        "--include-alnum/--no-include-alnum",
+        help="Include ASCII/fullwidth letters and digits (default: on, matches Jiten/JPDB/texthookers).",
     ),
     by_file: bool = typer.Option(
         False,

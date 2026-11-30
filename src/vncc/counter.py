@@ -67,7 +67,7 @@ def count_chars_in_text(
     text: str,
     *,
     profile: CountProfile = "default",
-    include_alnum: bool = False,
+    include_alnum: bool = True,
 ) -> int:
     """Count characters in a single normalized text string under the given profile."""
     if not text:
@@ -87,7 +87,7 @@ def count_parse_result(
     input_path: str,
     profile: CountProfile = "default",
     include_extra: bool = False,
-    include_alnum: bool = False,
+    include_alnum: bool = True,
     sample_size: int = 0,
 ) -> CountReport:
     """Aggregate normalized ScriptUnits into a canonical CountReport."""

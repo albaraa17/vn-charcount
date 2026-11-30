@@ -8,7 +8,11 @@ import shutil
 
 from vncc.counter import has_japanese
 from vncc.engines.base import EnginePlugin
-from vncc.engines.kirikiri_common import extract_xp3_scripts, find_kirikiri_warnings
+from vncc.engines.kirikiri_common import (
+    extract_xp3_scripts,
+    find_kirikiri_warnings,
+    sort_xp3_archives,
+)
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import read_text_file
 from vncc.utils.extra import is_extra_script
@@ -71,12 +75,18 @@ class KirikiriKagPlugin(EnginePlugin):
 
     def extract(self, game_dir: Path, work_dir: Path) -> Path:
         ctx = ScanContext(game_dir)
-        xp3s = ctx.find_by_ext(".xp3")
+        xp3s = sort_xp3_archives(ctx.find_by_ext(".xp3"))
         extracted_total = 0
         encrypted_total = 0
+        seen_by_basename: dict[str, Path] = {}
 
-        for xp3 in sorted(xp3s):
-            ext, enc = extract_xp3_scripts(xp3, work_dir, (".ks", ".tjs", ".txt"))
+        for xp3 in xp3s:
+            ext, enc = extract_xp3_scripts(
+                xp3,
+                work_dir,
+                (".ks", ".tjs", ".txt"),
+                seen_by_basename=seen_by_basename,
+            )
             extracted_total += ext
             encrypted_total += enc
 
