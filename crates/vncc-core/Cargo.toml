@@ -1,0 +1,21 @@
+[package]
+name = "vncc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core library for Visual Novel engine detection, extraction, parsing, and Japanese character counting"
+
+[dependencies]
+csv.workspace = true
+encoding_rs.workspace = true
+flate2.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true
+which.workspace = true

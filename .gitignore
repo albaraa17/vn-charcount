@@ -13,3 +13,5 @@ obj/
 .mypy_cache/
 .ruff_cache/
 tmp/
+/target
+target/

@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vncc-core",
+    "crates/vncc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/albaraa17/vn-charcount"
+description = "Modular, engine-aware Japanese character counter for Visual Novels"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+regex = "1"
+rayon = "1"
+walkdir = "2"
+tempfile = "3"
+encoding_rs = "0.8"
+flate2 = "1"
+sha1 = "0.10"
+csv = "1"
+which = "7"
+clap = { version = "4", features = ["derive"] }
+comfy-table = "7"
