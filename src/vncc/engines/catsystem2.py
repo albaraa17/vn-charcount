@@ -7,7 +7,7 @@ import re
 import struct
 import zlib
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import decode_bytes
@@ -124,13 +124,15 @@ def _parse_cst_bytes(
                 units.append(
                     ScriptUnit(
                         source_file=rel,
-                        kind="dialogue" if current_speaker else "narration",
+                        kind=classify_text_kind(cleaned, speaker=current_speaker),
                         text=cleaned,
                         speaker=current_speaker,
                         is_extra=extra,
                     )
                 )
+            current_speaker = None
         elif rec_type == 0x30:
+            current_speaker = None
             low = cleaned.lower()
             if low.startswith(("select ", "sel ")):
                 for part in cleaned.split()[1:]:

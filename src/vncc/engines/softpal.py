@@ -7,7 +7,7 @@ import re
 import shutil
 import struct
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import decode_bytes
@@ -93,7 +93,7 @@ _SYSTEM_SUBSTRINGS = (
     "見切れている可能性",
     "():",
 )
-_DIGIT_IKA_RE = re.compile(r"^\d+以下$")
+_DIGIT_IKA_RE = re.compile(r"^\d+以[上下]$")
 
 
 def _is_system_entry(s: str) -> bool:
@@ -103,7 +103,7 @@ def _is_system_entry(s: str) -> bool:
         return True
     if any(ext in s.lower() for ext in (".txt", ".csv", ".dat", ".png", ".jpg", ".ogg", ".wav")):
         return True
-    if any(fmt in s for fmt in ("%d", "%s", "%x", "%f", "%u", "%c")):
+    if any(fmt in s for fmt in ("%d", "%s", "%x", "%f", "%u", "%c", "%t")):
         return True
     if any(sub in s for sub in _SYSTEM_SUBSTRINGS):
         return True
@@ -222,7 +222,7 @@ class SoftpalPlugin(EnginePlugin):
                 if (
                     _is_speaker_name(cur)
                     and i + 1 < len(entries)
-                    and entries[i + 1].startswith(("「", "『", "（"))
+                    and classify_text_kind(entries[i + 1]) == "dialogue"
                 ):
                     units.append(
                         ScriptUnit(
@@ -241,9 +241,9 @@ class SoftpalPlugin(EnginePlugin):
                     i += 2
                     continue
 
-                kind = "dialogue" if cur.startswith(("「", "『")) else "narration"
+                kind = classify_text_kind(cur)
                 units.append(
-                    ScriptUnit(source_file=rel, kind=kind, text=cur, is_extra=extra)  # type: ignore[arg-type]
+                    ScriptUnit(source_file=rel, kind=kind, text=cur, is_extra=extra)
                 )
                 i += 1
 

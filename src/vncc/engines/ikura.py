@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import struct
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import decode_bytes
@@ -280,11 +280,7 @@ def parse_isf_bytes(
                     if ok and parts:
                         txt = "".join(parts)
                         if txt and has_japanese(txt):
-                            kind = (
-                                "dialogue"
-                                if (has_speaker or txt.lstrip().startswith(("「", "『", "（")))
-                                else "narration"
-                            )
+                            kind = classify_text_kind(txt, has_speaker=has_speaker)
                             units.append(
                                 ScriptUnit(
                                     source_file=rel,

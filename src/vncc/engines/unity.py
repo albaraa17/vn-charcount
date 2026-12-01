@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import (
     DetectResult,
@@ -28,6 +28,11 @@ _UNITY_RICH_TAG_RE = re.compile(r"</?(?:color|b|i|size|material|ruby|quad|align|
 _NANI_INLINE_BRACKET_RE = re.compile(r"\[[^\[\]\r\n]+\]")
 _NANI_CHOICE_RE = re.compile(r'^@choice\s+(?:"([^"]*)"|\'([^\']*)\'|([^\s]+))', re.IGNORECASE)
 _NANI_SPEAKER_RE = re.compile(r"^([^\s:：\[\]@;#][^:：]{0,30})[:：]\s*(.+)$")
+_KANA_RE = re.compile(r"[\u3041-\u3096\u30A1-\u30FA\u30FC\uFF66-\uFF9F]")
+_UNITY_RBS_RUBY_RE = re.compile(r"%rbs([^%{}]+)\{[^}]*\}%rbe")
+_UNITY_PCT_CODE_RE = re.compile(r"%co\d+|%coe", re.IGNORECASE)
+_HASH_MESNAME_RE = re.compile(r"^#MesName\(([^)]*)\)$", re.IGNORECASE)
+_HASH_CMD_RE = re.compile(r"^#[A-Za-z_][A-Za-z0-9_]*\(.*\)$")
 
 _UTAGE_SKIP_COMMANDS = frozenset(
     {
@@ -149,6 +154,7 @@ class UnityPlugin(EnginePlugin):
             raise ExtractionError(f"No Unity asset files found in {game_dir}.")
 
         extracted = 0
+        written_kana_scores: dict[Path, int] = {}
         for asset_path in targets:
             try:
                 env = UnityPy.load(str(asset_path))
@@ -163,25 +169,31 @@ class UnityPlugin(EnginePlugin):
                     raw_script = getattr(data, "m_Script", b"")
                     if isinstance(raw_script, str):
                         payload = raw_script.encode("utf-8")
-                        text_preview = raw_script
+                        full_text = raw_script
                     else:
                         payload = bytes(raw_script)
-                        text_preview = decode_bytes(payload[:4096])
+                        full_text = decode_bytes(payload)
                 except Exception:
                     continue
 
                 low_name = name.lower()
                 is_known_ext = low_name.endswith((".nani", ".csv", ".tsv", ".json"))
-                if not is_known_ext and not has_japanese(text_preview):
+                kana_count = len(_KANA_RE.findall(full_text))
+                if not is_known_ext and kana_count == 0:
                     continue
                 if "." not in Path(name).name:
                     name = f"{name}.txt"
 
                 safe_name = re.sub(r'[<>:"/\\|?*]', "_", name)
                 out_path = work_dir / safe_name
+                if out_path in written_kana_scores and kana_count <= written_kana_scores[out_path]:
+                    continue
+                is_new = out_path not in written_kana_scores
+                written_kana_scores[out_path] = kana_count
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_bytes(payload)
-                extracted += 1
+                if is_new:
+                    extracted += 1
 
         if extracted == 0:
             raise ExtractionError(
@@ -285,7 +297,12 @@ class UnityPlugin(EnginePlugin):
             cleaned = _strip_unity_tags(line)
             if cleaned and has_japanese(cleaned):
                 units.append(
-                    ScriptUnit(source_file=rel, kind="narration", text=cleaned, is_extra=extra)
+                    ScriptUnit(
+                        source_file=rel,
+                        kind=classify_text_kind(cleaned),
+                        text=cleaned,
+                        is_extra=extra,
+                    )
                 )
 
     def _parse_utage_csv(
@@ -371,7 +388,7 @@ class UnityPlugin(EnginePlugin):
                 units.append(
                     ScriptUnit(
                         source_file=rel,
-                        kind="dialogue" if speaker else "narration",
+                        kind=classify_text_kind(cleaned, speaker=speaker),
                         text=cleaned,
                         speaker=speaker,
                         is_extra=extra,
@@ -411,7 +428,7 @@ class UnityPlugin(EnginePlugin):
                             units.append(
                                 ScriptUnit(
                                     source_file=rel,
-                                    kind="dialogue" if spk else "narration",
+                                    kind=classify_text_kind(cleaned, speaker=spk),
                                     text=cleaned,
                                     speaker=spk,
                                     is_extra=extra,
@@ -437,9 +454,53 @@ class UnityPlugin(EnginePlugin):
             warnings.append(f"Failed reading {rel}: {exc}")
             return
 
+        current_speaker: str | None = None
         for raw_line in content.splitlines():
-            cleaned = _strip_unity_tags(raw_line)
+            s = raw_line.strip()
+            if not s or s.startswith("//"):
+                continue
+
+            m_mesname = _HASH_MESNAME_RE.match(s)
+            if m_mesname:
+                spk = m_mesname.group(1).strip()
+                if spk:
+                    current_speaker = spk
+                    if has_japanese(spk):
+                        units.append(
+                            ScriptUnit(
+                                source_file=rel,
+                                kind="speaker",
+                                text=spk,
+                                speaker=spk,
+                                is_extra=extra,
+                            )
+                        )
+                else:
+                    current_speaker = None
+                continue
+
+            if s.lower() == "#mesend()":
+                current_speaker = None
+                continue
+
+            if _HASH_CMD_RE.match(s):
+                continue
+
+            if s.count(",") >= 3:
+                fields = [f.strip() for f in s.split(",")]
+                if sum(1 for f in fields if not f or f.isascii()) >= 2:
+                    continue
+
+            cleaned = _UNITY_RBS_RUBY_RE.sub(r"\1", s)
+            cleaned = _UNITY_PCT_CODE_RE.sub("", cleaned)
+            cleaned = _strip_unity_tags(cleaned)
             if cleaned and has_japanese(cleaned):
                 units.append(
-                    ScriptUnit(source_file=rel, kind="narration", text=cleaned, is_extra=extra)
+                    ScriptUnit(
+                        source_file=rel,
+                        kind=classify_text_kind(cleaned, speaker=current_speaker),
+                        text=cleaned,
+                        speaker=current_speaker,
+                        is_extra=extra,
+                    )
                 )

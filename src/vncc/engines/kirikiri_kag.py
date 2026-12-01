@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import shutil
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.engines.kirikiri_common import (
     extract_xp3_scripts,
@@ -19,16 +19,31 @@ from vncc.utils.extra import is_extra_script
 from vncc.utils.scan import ScanContext
 
 _ISCRIPT_RE = re.compile(r"\[iscript\b.*?\].*?\[endscript\]", re.DOTALL | re.IGNORECASE)
-_MACRO_BLOCK_RE = re.compile(r"\[macro\b.*?\].*?\[endmacro\]", re.DOTALL | re.IGNORECASE)
+_AT_ISCRIPT_RE = re.compile(
+    r"^\s*@iscript\b.*?^\s*@endscript\b[^\r\n]*",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
+_MACRO_BLOCK_RE = re.compile(
+    r"\[macro\b[^\]]*\].*?\[endmacro\b[^\]]*\]", re.DOTALL | re.IGNORECASE
+)
+_AT_MACRO_BLOCK_RE = re.compile(
+    r"^\s*@macro\b.*?^\s*@endmacro\b[^\r\n]*",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
 _SPEAKER_BRACKET_RE = re.compile(r"^【([^】\r\n]+)】(.*)$")
 _SPEAKER_TAG_RE = re.compile(
-    r"\[(?:cn|talk|name|speaker|nm)\b[^\]]*?\b(?:name|text|str)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\]]+))[^\]]*\]",
+    r"\[(?:nm|cn|name|speaker|chara|ch|talk|msgname|ch_name\w*)\b[^\]]*?\b(?:name|text|str|chara|fn)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\]]+))[^\]]*\]",
     re.IGNORECASE,
 )
 _SPEAKER_AT_RE = re.compile(
-    r"^@(?:cn|talk|name|speaker|nm)\s+(?:(?:name|text|str)\s*=\s*)?(?:\"([^\"]*)\"|([^\s]+))",
+    r"^@(?:nm|cn|name|speaker|chara|ch|talk|msgname|ch_name\w*)\s+(?:(?:name|text|str|chara|fn)\s*=\s*)?(?:\"([^\"]*)\"|'([^']*)'|([^\s]+))",
     re.IGNORECASE,
 )
+_SPEAKER_CLEAR_TAG_RE = re.compile(
+    r"(?:^@|\[)\s*(?:ch_name_off|name_off|nm_off|cm|ct|er|hr|pg|np|pc|ps|p|system_menu_on)\b",
+    re.IGNORECASE,
+)
+_CLOSING_QUOTES = ("」", "』", "）", "”")
 _CHOICE_TAG_RE = re.compile(
     r"\[(?:sel|select|addselect|choice)\b[^\]]*?\b(?:text|str)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\]]+))[^\]]*\]",
     re.IGNORECASE,
@@ -124,20 +139,36 @@ class KirikiriKagPlugin(EnginePlugin):
                 continue
 
             content = _ISCRIPT_RE.sub("", content)
+            content = _AT_ISCRIPT_RE.sub("", content)
             content = _MACRO_BLOCK_RE.sub("", content)
+            content = _AT_MACRO_BLOCK_RE.sub("", content)
             current_speaker: str | None = None
+            in_quote: str | None = None
 
             for raw_line in content.splitlines():
                 line = raw_line.strip()
-                if not line or line.startswith((";", "*")):
+                if not line:
+                    current_speaker = None
+                    in_quote = None
+                    continue
+                if line.startswith("*"):
+                    current_speaker = None
+                    in_quote = None
+                    continue
+                if line.startswith(";"):
+                    continue
+
+                line = line.rstrip("\\").strip()
+                if not line:
                     continue
 
                 if line.startswith("@"):
                     m_spk = _SPEAKER_AT_RE.match(line)
                     if m_spk:
-                        spk = (m_spk.group(1) or m_spk.group(2) or "").strip()
+                        spk = (m_spk.group(1) or m_spk.group(2) or m_spk.group(3) or "").strip()
                         if spk:
                             current_speaker = spk
+                            in_quote = None
                             units.append(
                                 ScriptUnit(
                                     source_file=rel,
@@ -148,6 +179,8 @@ class KirikiriKagPlugin(EnginePlugin):
                                 )
                             )
                         continue
+                    current_speaker = None
+                    in_quote = None
                     if line.lower().startswith(("@addselect", "@sel", "@select")):
                         m_ch = re.search(
                             r'\b(?:text|str)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s]+))',
@@ -172,11 +205,16 @@ class KirikiriKagPlugin(EnginePlugin):
                         )
                     continue
 
-                # Handle inline speaker tags like [cn name="紗雪"]
+                has_page_break = bool(_SPEAKER_CLEAR_TAG_RE.search(line))
+                line_had_speaker = False
+
+                # Handle inline speaker tags like [cn name="紗雪"] or [name fn=夜子]
                 for m_spk_tag in _SPEAKER_TAG_RE.finditer(line):
                     spk = (m_spk_tag.group(1) or m_spk_tag.group(2) or m_spk_tag.group(3) or "").strip()
                     if spk:
                         current_speaker = spk
+                        in_quote = None
+                        line_had_speaker = True
                         units.append(
                             ScriptUnit(
                                 source_file=rel,
@@ -192,6 +230,8 @@ class KirikiriKagPlugin(EnginePlugin):
                 for m_link in _LINK_RE.finditer(line):
                     choice_txt = _INLINE_TAG_RE.sub("", m_link.group(1)).strip()
                     if choice_txt and has_japanese(choice_txt):
+                        current_speaker = None
+                        in_quote = None
                         units.append(
                             ScriptUnit(
                                 source_file=rel,
@@ -206,6 +246,8 @@ class KirikiriKagPlugin(EnginePlugin):
                 for m_choice in _CHOICE_TAG_RE.finditer(line):
                     ch_txt = (m_choice.group(1) or m_choice.group(2) or m_choice.group(3) or "").strip()
                     if ch_txt and has_japanese(ch_txt):
+                        current_speaker = None
+                        in_quote = None
                         units.append(
                             ScriptUnit(
                                 source_file=rel,
@@ -217,6 +259,9 @@ class KirikiriKagPlugin(EnginePlugin):
                 line = _CHOICE_TAG_RE.sub("", line).strip()
 
                 if not line:
+                    if has_page_break and not line_had_speaker:
+                        current_speaker = None
+                        in_quote = None
                     continue
 
                 # Check 【Speaker】Prefix
@@ -226,6 +271,8 @@ class KirikiriKagPlugin(EnginePlugin):
                     rest = m_brk.group(2).strip()
                     if spk:
                         current_speaker = spk
+                        in_quote = None
+                        line_had_speaker = True
                         units.append(
                             ScriptUnit(
                                 source_file=rel,
@@ -237,6 +284,9 @@ class KirikiriKagPlugin(EnginePlugin):
                         )
                     line = rest
                     if not line:
+                        if has_page_break and not line_had_speaker:
+                            current_speaker = None
+                            in_quote = None
                         continue
 
                 for tag_m in _INLINE_TAG_RE.finditer(line):
@@ -248,15 +298,42 @@ class KirikiriKagPlugin(EnginePlugin):
 
                 dialogue_txt = _INLINE_TAG_RE.sub("", line).strip()
                 if dialogue_txt and has_japanese(dialogue_txt):
-                    kind = "dialogue" if current_speaker else "narration"
-                    units.append(
-                        ScriptUnit(
-                            source_file=rel,
-                            kind=kind,  # type: ignore[arg-type]
-                            text=dialogue_txt,
-                            speaker=current_speaker,
-                            is_extra=extra,
+                    if in_quote is not None:
+                        kind = "dialogue"
+                        units.append(
+                            ScriptUnit(
+                                source_file=rel,
+                                kind=kind,
+                                text=dialogue_txt,
+                                speaker=current_speaker,
+                                is_extra=extra,
+                            )
                         )
-                    )
+                        if in_quote in dialogue_txt:
+                            in_quote = None
+                            current_speaker = None
+                    else:
+                        kind = classify_text_kind(dialogue_txt, speaker=current_speaker)
+                        units.append(
+                            ScriptUnit(
+                                source_file=rel,
+                                kind=kind,
+                                text=dialogue_txt,
+                                speaker=current_speaker,
+                                is_extra=extra,
+                            )
+                        )
+                        if dialogue_txt.startswith("「") and "」" not in dialogue_txt:
+                            in_quote = "」"
+                        elif (
+                            dialogue_txt.endswith(_CLOSING_QUOTES)
+                            or has_page_break
+                            or (not dialogue_txt.startswith(("「", "『", "（", "“")))
+                        ):
+                            current_speaker = None
+                else:
+                    if has_page_break and not line_had_speaker:
+                        current_speaker = None
+                        in_quote = None
 
         return ParseResult(units=units, skipped=skipped, warnings=warnings)

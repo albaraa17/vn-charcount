@@ -19,7 +19,18 @@ from vncc.utils.scan import ScanContext
 _SCRIPT_EXTS = (".ast", ".lua")
 _NON_JA_LANGS = frozenset({"en", "cn", "zh", "ko", "tw", "es", "fr", "de", "ru"})
 _IGNORED_INLINE_TAGS = frozenset(
-    {"ruby", "/ruby", "rt2", "wait", "ex", "font", "/font", "savetitle"}
+    {
+        "ruby",
+        "/ruby",
+        "rt2",
+        "wait",
+        "ex",
+        "exfont",
+        "/exfont",
+        "font",
+        "/font",
+        "savetitle",
+    }
 )
 _LUA_WS_RE = re.compile(r"[ \t\r\n]+")
 _LUA_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")

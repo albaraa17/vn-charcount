@@ -7,7 +7,7 @@ import re
 import shutil
 import struct
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import decode_bytes
@@ -19,6 +19,24 @@ _ARC_V3_MAGIC = b"MajiroArcV3.000\x00"
 _MJO_PLAIN_MAGIC = b"MajiroObjV1.000\x00"
 _MJO_XOR_MAGIC = b"MajiroObjX1.000\x00"
 _SPEAKER_RE = re.compile(r"^【([^】\r\n]+)】(.*)$")
+_INLINE_SPEAKER_QUOTE_RE = re.compile(
+    r"^([^\s「」『』（）()【】]{1,12})([「『（].*)$", re.DOTALL
+)
+_MAJIRO_NON_SPEAKER_CHARS = set("_/\\=;:、。「」『』\n\r\t")
+_MAJIRO_NON_SPEAKER_START = ("「", "『", "（", "(", "[", "@", "#", "/", "\\")
+_MAJIRO_SENTENCE_END = ("。", "！", "？", "…", "」", "』", "）", ")")
+
+
+def _is_plausible_majiro_speaker(s: str) -> bool:
+    if not s or len(s) > 20:
+        return False
+    if s.startswith(_MAJIRO_NON_SPEAKER_START):
+        return False
+    if any(ch in _MAJIRO_NON_SPEAKER_CHARS for ch in s):
+        return False
+    if s.endswith(_MAJIRO_SENTENCE_END) and not all(ch in ("？", "?") for ch in s):
+        return False
+    return True
 
 
 def _build_crc32_xor_key() -> bytes:
@@ -112,9 +130,21 @@ def _parse_mjo_bytes(
     text_buf: list[str] = []
     candidate_speaker: str | None = None
     last_unused_jp: str | None = None
+    active_quote: str | None = None
+    active_quote_speaker: str | None = None
+    active_quote_lines: int = 0
+
+    def _emit_speaker(spk: str) -> None:
+        if spk:
+            units.append(
+                ScriptUnit(
+                    source_file=rel, kind="speaker", text=spk, speaker=spk, is_extra=extra
+                )
+            )
 
     def _flush_text() -> None:
         nonlocal candidate_speaker, last_unused_jp
+        nonlocal active_quote, active_quote_speaker, active_quote_lines
         joined = "".join(text_buf).replace("\\n", "\n").strip()
         text_buf.clear()
         if not joined or not has_japanese(joined):
@@ -124,12 +154,7 @@ def _parse_mjo_bytes(
         if m_spk:
             spk = m_spk.group(1).strip()
             rest = m_spk.group(2).strip()
-            if spk:
-                units.append(
-                    ScriptUnit(
-                        source_file=rel, kind="speaker", text=spk, speaker=spk, is_extra=extra
-                    )
-                )
+            _emit_speaker(spk)
             if rest and has_japanese(rest):
                 units.append(
                     ScriptUnit(
@@ -140,29 +165,90 @@ def _parse_mjo_bytes(
                         is_extra=extra,
                     )
                 )
+                if rest.startswith("「") and "」" not in rest:
+                    active_quote = "」"
+                    active_quote_speaker = spk or None
+                    active_quote_lines = 1
+                else:
+                    active_quote = None
+                    active_quote_speaker = None
+                    active_quote_lines = 0
+            else:
+                active_quote = None
+                active_quote_speaker = None
+                active_quote_lines = 0
             candidate_speaker = None
             last_unused_jp = None
             return
 
+        m_inline = _INLINE_SPEAKER_QUOTE_RE.match(joined)
+        if m_inline:
+            spk = m_inline.group(1).strip()
+            rest = m_inline.group(2).strip()
+            if _is_plausible_majiro_speaker(spk) and classify_text_kind(rest) == "dialogue":
+                _emit_speaker(spk)
+                units.append(
+                    ScriptUnit(
+                        source_file=rel,
+                        kind="dialogue",
+                        text=rest,
+                        speaker=spk,
+                        is_extra=extra,
+                    )
+                )
+                candidate_speaker = None
+                last_unused_jp = None
+                if rest.startswith("「") and "」" not in rest:
+                    active_quote = "」"
+                    active_quote_speaker = spk
+                    active_quote_lines = 1
+                else:
+                    active_quote = None
+                    active_quote_speaker = None
+                    active_quote_lines = 0
+                return
+
+        if active_quote is not None:
+            if candidate_speaker or active_quote_lines >= 6:
+                active_quote = None
+                active_quote_speaker = None
+                active_quote_lines = 0
+            else:
+                units.append(
+                    ScriptUnit(
+                        source_file=rel,
+                        kind="dialogue",
+                        text=joined,
+                        speaker=active_quote_speaker,
+                        is_extra=extra,
+                    )
+                )
+                active_quote_lines += 1
+                if active_quote in joined:
+                    active_quote = None
+                    active_quote_speaker = None
+                    active_quote_lines = 0
+                return
+
         spk = candidate_speaker
         if spk:
-            units.append(
-                ScriptUnit(
-                    source_file=rel, kind="speaker", text=spk, speaker=spk, is_extra=extra
-                )
-            )
+            _emit_speaker(spk)
             candidate_speaker = None
             last_unused_jp = None
 
         units.append(
             ScriptUnit(
                 source_file=rel,
-                kind="dialogue" if spk else "narration",
+                kind=classify_text_kind(joined, speaker=spk),
                 text=joined,
                 speaker=spk,
                 is_extra=extra,
             )
         )
+        if joined.startswith("「") and "」" not in joined:
+            active_quote = "」"
+            active_quote_speaker = spk
+            active_quote_lines = 1
 
     i = 0
     n = len(bc)
@@ -199,10 +285,11 @@ def _parse_mjo_bytes(
                     skipped.append(
                         SkippedUnit(source_file=rel, text=last_unused_jp, reason="majiro_ldstr")
                     )
-                if len(s) <= 20 and not any(p in s for p in "。！？…「」"):
+                if _is_plausible_majiro_speaker(s):
                     candidate_speaker = s
                     last_unused_jp = None
                 else:
+                    candidate_speaker = None
                     last_unused_jp = s
         elif op in (0x0800, 0x0803, 0x082C, 0x082D, 0x082E, 0x082F, 0x0830, 0x0831, 0x0832, 0x0833, 0x0837, 0x0838, 0x0839, 0x083B):
             i += 4

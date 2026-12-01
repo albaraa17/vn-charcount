@@ -10,7 +10,7 @@ import re
 import shutil
 import tempfile
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import (
     DetectResult,
@@ -365,6 +365,7 @@ class SiglusPlugin(EnginePlugin):
             try:
                 with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
                     reader = csv.DictReader(fh)
+                    pending_speaker: str | None = None
                     for row in reader:
                         raw_text = _unescape_csv_text(row.get("original"))
                         text = _strip_siglus_markup(raw_text).strip()
@@ -376,15 +377,19 @@ class SiglusPlugin(EnginePlugin):
                             kind_num = 3
 
                         if kind_num == 1:
+                            kind = classify_text_kind(text, speaker=pending_speaker)
                             units.append(
                                 ScriptUnit(
                                     source_file=rel,
-                                    kind="dialogue",
+                                    kind=kind,
                                     text=text,
+                                    speaker=pending_speaker,
                                     is_extra=extra,
                                 )
                             )
+                            pending_speaker = None
                         elif kind_num == 2:
+                            pending_speaker = text
                             units.append(
                                 ScriptUnit(
                                     source_file=rel,
@@ -395,6 +400,7 @@ class SiglusPlugin(EnginePlugin):
                                 )
                             )
                         else:
+                            pending_speaker = None
                             if has_japanese(text):
                                 skipped.append(
                                     SkippedUnit(
@@ -422,12 +428,15 @@ class SiglusPlugin(EnginePlugin):
             for raw_line in raw.splitlines():
                 line = raw_line.split("//", 1)[0].strip()
                 if not line:
+                    current_speaker = None
                     continue
                 if line.startswith(("#", "$")):
+                    current_speaker = None
                     continue
 
                 center_m = _SS_CENTER_TEXT_RE.search(line)
                 if center_m:
+                    current_speaker = None
                     txt = _strip_siglus_markup(center_m.group(1)).strip()
                     if txt:
                         units.append(
@@ -442,6 +451,7 @@ class SiglusPlugin(EnginePlugin):
 
                 sel_m = _SS_SEL_RE.search(line)
                 if sel_m:
+                    current_speaker = None
                     for q in _QUOTED_STR_RE.findall(sel_m.group(1)):
                         choice_txt = _strip_siglus_markup(q).strip()
                         if choice_txt and has_japanese(choice_txt):
@@ -456,6 +466,7 @@ class SiglusPlugin(EnginePlugin):
                     continue
 
                 if line.startswith("@"):
+                    current_speaker = None
                     for q in _QUOTED_STR_RE.findall(line):
                         if has_japanese(q):
                             skipped.append(
@@ -467,16 +478,17 @@ class SiglusPlugin(EnginePlugin):
                 if spk_m:
                     spk = spk_m.group(1).strip()
                     rest = _strip_siglus_markup(spk_m.group(2)).strip()
-                    current_speaker = spk
-                    units.append(
-                        ScriptUnit(
-                            source_file=rel,
-                            kind="speaker",
-                            text=spk,
-                            speaker=spk,
-                            is_extra=extra,
+                    current_speaker = spk or None
+                    if spk:
+                        units.append(
+                            ScriptUnit(
+                                source_file=rel,
+                                kind="speaker",
+                                text=spk,
+                                speaker=spk,
+                                is_extra=extra,
+                            )
                         )
-                    )
                     if rest:
                         units.append(
                             ScriptUnit(
@@ -487,20 +499,24 @@ class SiglusPlugin(EnginePlugin):
                                 is_extra=extra,
                             )
                         )
+                        if rest.endswith(("」", "』", "）", "”")):
+                            current_speaker = None
                     continue
 
                 cleaned = _strip_siglus_markup(line).strip()
                 if cleaned and has_japanese(cleaned):
-                    kind = "dialogue" if current_speaker else "narration"
+                    kind = classify_text_kind(cleaned, speaker=current_speaker)
                     units.append(
                         ScriptUnit(
                             source_file=rel,
-                            kind=kind,  # type: ignore[arg-type]
+                            kind=kind,
                             text=cleaned,
                             speaker=current_speaker,
                             is_extra=extra,
                         )
                     )
+                    if cleaned.endswith(("」", "』", "）", "”")) or current_speaker is None:
+                        current_speaker = None
                 elif cleaned:
                     current_speaker = None
 

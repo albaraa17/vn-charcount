@@ -7,7 +7,7 @@ import re
 import shutil
 import struct
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.extra import is_extra_script
@@ -138,9 +138,9 @@ class TypeMoonPlugin(EnginePlugin):
                 cleaned = _clean_tm_text(line)
                 if not cleaned or not has_japanese(cleaned):
                     continue
-                kind = "dialogue" if cleaned.startswith(("「", "『")) else "narration"
+                kind = classify_text_kind(cleaned)
                 units.append(
-                    ScriptUnit(source_file=rel, kind=kind, text=cleaned, is_extra=extra)  # type: ignore[arg-type]
+                    ScriptUnit(source_file=rel, kind=kind, text=cleaned, is_extra=extra)
                 )
 
         return ParseResult(units=units, skipped=skipped, warnings=warnings)

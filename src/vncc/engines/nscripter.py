@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import shutil
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import decode_bytes, read_text_file
@@ -154,11 +154,16 @@ class NScripterPlugin(EnginePlugin):
 
             for raw_line in content.splitlines():
                 line = raw_line.split(";", 1)[0].strip()
-                if not line or line.startswith(("*", "~")):
+                if not line:
+                    current_speaker = None
+                    continue
+                if line.startswith(("*", "~")):
+                    current_speaker = None
                     continue
 
                 m_sel = _NSCR_SELECT_RE.match(line)
                 if m_sel:
+                    current_speaker = None
                     for q in _QUOTED_STR_RE.findall(m_sel.group(1)):
                         c_txt = _strip_nscr_controls(q)
                         if c_txt and has_japanese(c_txt):
@@ -171,12 +176,14 @@ class NScripterPlugin(EnginePlugin):
 
                 low = line.lower()
                 if low.startswith(_NSCR_CMD_PREFIXES) or low in ("return", "next", "reset", "end", "nsa"):
+                    current_speaker = None
                     if has_japanese(line):
                         skipped.append(
                             SkippedUnit(source_file=rel, text=line, reason="nscr_cmd")
                         )
                     continue
 
+                had_wait = line.endswith(("@", "\\"))
                 m_spk = _SPEAKER_BRACKET_RE.match(line)
                 if m_spk:
                     spk = m_spk.group(1).strip()
@@ -202,6 +209,8 @@ class NScripterPlugin(EnginePlugin):
                                 is_extra=extra,
                             )
                         )
+                        if had_wait or rest.endswith(("」", "』", "）", "”")):
+                            current_speaker = None
                     continue
 
                 cleaned = _strip_nscr_controls(line)
@@ -209,11 +218,17 @@ class NScripterPlugin(EnginePlugin):
                     units.append(
                         ScriptUnit(
                             source_file=rel,
-                            kind="dialogue" if current_speaker else "narration",
+                            kind=classify_text_kind(cleaned, speaker=current_speaker),
                             text=cleaned,
                             speaker=current_speaker,
                             is_extra=extra,
                         )
                     )
+                    if (
+                        had_wait
+                        or cleaned.endswith(("」", "』", "）", "”"))
+                        or current_speaker is None
+                    ):
+                        current_speaker = None
 
         return ParseResult(units=units, skipped=skipped)

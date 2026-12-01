@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import struct
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.extra import is_extra_script
@@ -163,12 +163,13 @@ def _parse_ws2_bytes(
                     units.append(
                         ScriptUnit(
                             source_file=rel,
-                            kind="dialogue" if current_speaker else "narration",
+                            kind=classify_text_kind(dlg, speaker=current_speaker),
                             text=dlg,
                             speaker=current_speaker,
                             is_extra=extra,
                         )
                     )
+                    current_speaker = None
                     pos = nxt2
                     continue
             if s1 and has_japanese(s1):
@@ -176,12 +177,13 @@ def _parse_ws2_bytes(
                 units.append(
                     ScriptUnit(
                         source_file=rel,
-                        kind="dialogue" if current_speaker else "narration",
+                        kind=classify_text_kind(dlg, speaker=current_speaker),
                         text=dlg,
                         speaker=current_speaker,
                         is_extra=extra,
                     )
                 )
+                current_speaker = None
                 pos = nxt1
                 continue
         elif op == 0x0F and pos + 3 < n:
@@ -208,6 +210,7 @@ def _parse_ws2_bytes(
                     while cur < n and buf[cur] == 0:
                         cur += 1
                 if parsed_choices > 0:
+                    current_speaker = None
                     pos = cur
                     continue
         pos += 1

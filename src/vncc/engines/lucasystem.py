@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import struct
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import read_text_file
@@ -157,6 +157,7 @@ def _emit_luca_line(
                     is_extra=extra,
                 )
             )
+            return None
         return current_speaker
 
     if text.startswith("【") and "】" in text:
@@ -185,24 +186,22 @@ def _emit_luca_line(
                         is_extra=extra,
                     )
                 )
+                return None
             return current_speaker
 
     cleaned = _clean_luca_text(text)
     if cleaned and has_japanese(cleaned):
-        kind = (
-            "dialogue"
-            if (current_speaker or cleaned.startswith(("「", "『")))
-            else "narration"
-        )
+        kind = classify_text_kind(cleaned, speaker=current_speaker)
         units.append(
             ScriptUnit(
                 source_file=rel,
-                kind=kind,  # type: ignore[arg-type]
+                kind=kind,
                 text=cleaned,
                 speaker=current_speaker,
                 is_extra=extra,
             )
         )
+        return None
     return current_speaker
 
 

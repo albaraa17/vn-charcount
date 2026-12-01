@@ -77,6 +77,29 @@ def strip_common_ruby(text: str) -> str:
     return cleaned
 
 
+_WHOLE_LINE_QUOTES: tuple[tuple[str, str], ...] = (("『", "』"), ("（", "）"), ("“", "”"))
+
+
+def classify_text_kind(
+    text: str,
+    *,
+    speaker: str | None = None,
+    has_speaker: bool = False,
+) -> Literal["dialogue", "narration"]:
+    """Classify a story text line as 'dialogue' or 'narration'."""
+    if (speaker and speaker.strip()) or has_speaker:
+        return "dialogue"
+    s = text.strip()
+    if not s:
+        return "narration"
+    if s.startswith("「") and ("」" not in s or s.endswith("」")):
+        return "dialogue"
+    for open_q, close_q in _WHOLE_LINE_QUOTES:
+        if s.startswith(open_q) and s.endswith(close_q):
+            return "dialogue"
+    return "narration"
+
+
 def count_chars_in_text(
     text: str,
     *,

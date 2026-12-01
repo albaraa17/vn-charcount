@@ -9,7 +9,7 @@ import shutil
 import struct
 from typing import Any
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import read_text_file
@@ -17,6 +17,10 @@ from vncc.utils.extra import is_extra_script
 from vncc.utils.scan import ScanContext
 
 _ISCRIPT_RE = re.compile(r"\[iscript\b.*?\].*?\[endscript\]", re.DOTALL | re.IGNORECASE)
+_AT_ISCRIPT_RE = re.compile(
+    r"^\s*@iscript\b.*?^\s*@endscript\b[^\r\n]*",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
 _HTML_BLOCK_RE = re.compile(r"\[html\b.*?\].*?\[endhtml\]", re.DOTALL | re.IGNORECASE)
 _RUBY_TAG_RE = re.compile(r"\[ruby\s+[^\]]*\]", re.IGNORECASE)
 _CHOICE_TAG_RE = re.compile(
@@ -24,6 +28,9 @@ _CHOICE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_TAG_RE = re.compile(r"\[[^\[\]\r\n]+\]")
+_SPEAKER_CLEAR_TAG_RE = re.compile(
+    r"(?:^@|\[)\s*(?:_tb_end_text|cm|er|ct|chara_hide)\b", re.IGNORECASE
+)
 _TYRANO_MARKERS_IN_KS = (
     "[tb_start_text",
     "[tb_show_message_window",
@@ -31,6 +38,16 @@ _TYRANO_MARKERS_IN_KS = (
     "@chara_show",
     "[tb_eval",
 )
+
+
+def _is_ignored_tyrano_rel(rel: str) -> bool:
+    parts = [p.lower() for p in rel.replace("\\", "/").split("/") if p]
+    if any(p in ("others", "plugin", "docs", "tyrano") for p in parts):
+        return True
+    for i in range(len(parts) - 1):
+        if parts[i] == "scenario" and parts[i + 1] == "system":
+            return True
+    return False
 
 
 def _read_asar_tree(asar_path: Path) -> tuple[dict[str, Any], int]:
@@ -180,9 +197,14 @@ class TyranoPlugin(EnginePlugin):
         raise ExtractionError(f"No TyranoScript .ks files found or extracted from {game_dir}.")
 
     def parse(self, script_dir: Path) -> ParseResult:
-        ks_files = sorted(script_dir.rglob("*.ks"))
-        if not ks_files:
+        all_ks = sorted(script_dir.rglob("*.ks"))
+        if not all_ks:
             return ParseResult(warnings=[f"No .ks files found in {script_dir}"])
+        ks_files = [
+            p for p in all_ks if not _is_ignored_tyrano_rel(p.relative_to(script_dir).as_posix())
+        ]
+        if not ks_files:
+            ks_files = all_ks
 
         units: list[ScriptUnit] = []
         skipped: list[SkippedUnit] = []
@@ -198,6 +220,7 @@ class TyranoPlugin(EnginePlugin):
                 continue
 
             text = _ISCRIPT_RE.sub("", text)
+            text = _AT_ISCRIPT_RE.sub("", text)
             text = _HTML_BLOCK_RE.sub("", text)
             current_speaker: str | None = None
 
@@ -205,12 +228,15 @@ class TyranoPlugin(EnginePlugin):
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
-                if stripped.startswith((";", "*")):
+                if stripped.startswith(";"):
+                    continue
+                if stripped.startswith("*"):
+                    current_speaker = None
                     continue
 
-                # #Speaker or bare # (clears speaker)
+                # #Speaker or bare # (clears speaker); strip :emotion suffix
                 if stripped.startswith("#"):
-                    spk = stripped[1:].strip()
+                    spk = stripped[1:].strip().split(":", 1)[0].strip()
                     if not spk:
                         current_speaker = None
                     else:
@@ -226,6 +252,8 @@ class TyranoPlugin(EnginePlugin):
                         )
                     continue
 
+                has_clear = bool(_SPEAKER_CLEAR_TAG_RE.search(stripped))
+
                 # Extract [glink ...] / [button ...] choices before stripping inline tags
                 for cm in _CHOICE_TAG_RE.finditer(stripped):
                     choice_txt = (cm.group(1) or cm.group(2) or cm.group(3) or "").strip()
@@ -240,6 +268,8 @@ class TyranoPlugin(EnginePlugin):
                         )
 
                 if stripped.startswith("@"):
+                    if has_clear:
+                        current_speaker = None
                     # Handle @glink text="..." / @button text="..."
                     if stripped.lower().startswith(("@glink", "@button")):
                         m_attr = re.search(
@@ -276,15 +306,17 @@ class TyranoPlugin(EnginePlugin):
 
                 dialogue_txt = _INLINE_TAG_RE.sub("", without_choices).strip()
                 if dialogue_txt and has_japanese(dialogue_txt):
-                    kind = "dialogue" if current_speaker else "narration"
+                    kind = classify_text_kind(dialogue_txt, speaker=current_speaker)
                     units.append(
                         ScriptUnit(
                             source_file=rel,
-                            kind=kind,  # type: ignore[arg-type]
+                            kind=kind,
                             text=dialogue_txt,
                             speaker=current_speaker,
                             is_extra=extra,
                         )
                     )
+                if has_clear:
+                    current_speaker = None
 
         return ParseResult(units=units, skipped=skipped, warnings=warnings)

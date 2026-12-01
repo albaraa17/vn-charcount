@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import struct
 
-from vncc.counter import has_japanese
+from vncc.counter import classify_text_kind, has_japanese
 from vncc.engines.base import EnginePlugin
 from vncc.models import DetectResult, ExtractionError, ParseResult, ScriptUnit, SkippedUnit
 from vncc.utils.encoding import decode_bytes
@@ -30,6 +30,17 @@ _NON_SCRIPT_MAGICS = (
 _OP_PUSH_STR = 0x00000003
 _OP_MSG_SHOW = 0x00000140
 _OP_CHOICE = 0x00000142
+_BGI_NON_SPEAKER_CHARS = set("、。！…「」『』（）_/\\=\n\r\t")
+
+
+def _is_plausible_bgi_speaker(s: str) -> bool:
+    if not s or len(s) > 16:
+        return False
+    if any(ch in _BGI_NON_SPEAKER_CHARS for ch in s):
+        return False
+    if ("？" in s or "?" in s) and not all(ch in ("？", "?") for ch in s):
+        return False
+    return True
 
 
 def _bgi_update_key(key: int) -> tuple[int, int]:
@@ -411,22 +422,44 @@ def _parse_bgi_script(
             found_display_op = True
             jp_strs = [s for s in pushed_strings if s and has_japanese(s)]
             if len(jp_strs) >= 2:
-                spk = jp_strs[-2].strip()
+                cand_spk = jp_strs[-2].strip()
                 txt = jp_strs[-1].strip()
-                units.append(
-                    ScriptUnit(
-                        source_file=rel, kind="speaker", text=spk, speaker=spk, is_extra=extra
+                if _is_plausible_bgi_speaker(cand_spk) and classify_text_kind(txt) == "dialogue":
+                    units.append(
+                        ScriptUnit(
+                            source_file=rel,
+                            kind="speaker",
+                            text=cand_spk,
+                            speaker=cand_spk,
+                            is_extra=extra,
+                        )
                     )
-                )
-                units.append(
-                    ScriptUnit(
-                        source_file=rel, kind="dialogue", text=txt, speaker=spk, is_extra=extra
+                    units.append(
+                        ScriptUnit(
+                            source_file=rel,
+                            kind="dialogue",
+                            text=txt,
+                            speaker=cand_spk,
+                            is_extra=extra,
+                        )
                     )
-                )
+                else:
+                    units.append(
+                        ScriptUnit(
+                            source_file=rel,
+                            kind=classify_text_kind(txt),
+                            text=txt,
+                            is_extra=extra,
+                        )
+                    )
             elif len(jp_strs) == 1:
+                txt = jp_strs[0].strip()
                 units.append(
                     ScriptUnit(
-                        source_file=rel, kind="narration", text=jp_strs[0].strip(), is_extra=extra
+                        source_file=rel,
+                        kind=classify_text_kind(txt),
+                        text=txt,
+                        is_extra=extra,
                     )
                 )
             pushed_strings.clear()
@@ -468,7 +501,12 @@ def _parse_bgi_script(
                 continue
             if s and has_japanese(s) and any(0x3040 <= ord(ch) <= 0x9FFF for ch in s):
                 units.append(
-                    ScriptUnit(source_file=rel, kind="narration", text=s, is_extra=extra)
+                    ScriptUnit(
+                        source_file=rel,
+                        kind=classify_text_kind(s),
+                        text=s,
+                        is_extra=extra,
+                    )
                 )
 
 
