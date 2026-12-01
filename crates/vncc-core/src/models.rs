@@ -217,6 +217,15 @@ pub struct ParseResult {
     pub warnings: Vec<String>,
 }
 
+impl ParseResult {
+    pub fn with_warning(warning: impl Into<String>) -> Self {
+        Self {
+            warnings: vec![warning.into()],
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileCount {
     pub source_file: String,

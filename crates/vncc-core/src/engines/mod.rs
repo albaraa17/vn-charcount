@@ -1,15 +1,23 @@
 pub mod artemis;
 pub mod bgi;
 pub mod catsystem2;
+pub mod ikura;
 pub mod kirikiri_common;
 pub mod kirikiri_kag;
 pub mod kirikiri_psb;
+pub mod kogado;
+pub mod leaf;
+pub mod lightvn;
 pub mod lucasystem;
+pub mod majiro;
 pub mod nscripter;
 pub mod qlie;
 pub mod renpy;
 pub mod siglus;
+pub mod softpal;
 pub mod tyrano;
+pub mod typemoon;
+pub mod unity;
 pub mod willplus;
 pub mod yuris;
 
@@ -39,14 +47,22 @@ pub trait EnginePlugin: Send + Sync {
 static ARTEMIS: artemis::ArtemisPlugin = artemis::ArtemisPlugin;
 static BGI: bgi::BgiPlugin = bgi::BgiPlugin;
 static CATSYSTEM2: catsystem2::CatSystem2Plugin = catsystem2::CatSystem2Plugin;
+static IKURA: ikura::IkuraPlugin = ikura::IkuraPlugin;
 static KIRIKIRI_KAG: kirikiri_kag::KirikiriKagPlugin = kirikiri_kag::KirikiriKagPlugin;
 static KIRIKIRI_PSB: kirikiri_psb::KirikiriPsbPlugin = kirikiri_psb::KirikiriPsbPlugin;
+static KOGADO: kogado::KogadoPlugin = kogado::KogadoPlugin;
+static LEAF: leaf::LeafPlugin = leaf::LeafPlugin;
+static LIGHTVN: lightvn::LightVnPlugin = lightvn::LightVnPlugin;
 static LUCASYSTEM: lucasystem::LucaSystemPlugin = lucasystem::LucaSystemPlugin;
+static MAJIRO: majiro::MajiroPlugin = majiro::MajiroPlugin;
 static NSCRIPTER: nscripter::NScripterPlugin = nscripter::NScripterPlugin;
 static QLIE: qlie::QliePlugin = qlie::QliePlugin;
 static RENPY: renpy::RenPyPlugin = renpy::RenPyPlugin;
 static SIGLUS: siglus::SiglusPlugin = siglus::SiglusPlugin;
+static SOFTPAL: softpal::SoftpalPlugin = softpal::SoftpalPlugin;
 static TYRANO: tyrano::TyranoPlugin = tyrano::TyranoPlugin;
+static TYPEMOON: typemoon::TypeMoonPlugin = typemoon::TypeMoonPlugin;
+static UNITY: unity::UnityPlugin = unity::UnityPlugin;
 static WILLPLUS: willplus::WillPlusPlugin = willplus::WillPlusPlugin;
 static YURIS: yuris::YurisPlugin = yuris::YurisPlugin;
 
@@ -56,6 +72,7 @@ static ENGINES: &[&'static dyn EnginePlugin] = &[
     &TYRANO,
     &KIRIKIRI_PSB,
     &KIRIKIRI_KAG,
+    &UNITY,
     &BGI,
     &WILLPLUS,
     &YURIS,
@@ -64,6 +81,13 @@ static ENGINES: &[&'static dyn EnginePlugin] = &[
     &NSCRIPTER,
     &LUCASYSTEM,
     &QLIE,
+    &MAJIRO,
+    &LEAF,
+    &SOFTPAL,
+    &TYPEMOON,
+    &KOGADO,
+    &LIGHTVN,
+    &IKURA,
 ];
 
 pub fn list_engines() -> &'static [&'static dyn EnginePlugin] {
