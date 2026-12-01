@@ -3,19 +3,20 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 try {
-    python -m PyInstaller --noconfirm --clean packaging/vncc_gui.spec
+    cargo build --release --workspace
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
 
-    $OutExe = Join-Path $RepoRoot "dist\vncc-gui.exe"
-    if (-not (Test-Path $OutExe)) {
-        throw "Expected executable not found at $OutExe"
+    foreach ($BinName in @("vncc.exe", "vncc-gui.exe")) {
+        $BinPath = Join-Path $RepoRoot "target\release\$BinName"
+        if (-not (Test-Path $BinPath)) {
+            throw "Expected release binary not found at $BinPath"
+        }
+        $Info = Get-Item $BinPath
+        $SizeMB = [math]::Round($Info.Length / 1MB, 2)
+        Write-Host "Built release binary: $($Info.FullName) ($SizeMB MB, $($Info.Length) bytes)"
     }
-
-    $Info = Get-Item $OutExe
-    $SizeMB = [math]::Round($Info.Length / 1MB, 2)
-    Write-Host "Built standalone executable: $($Info.FullName) ($SizeMB MB, $($Info.Length) bytes)"
 }
 finally {
     Pop-Location

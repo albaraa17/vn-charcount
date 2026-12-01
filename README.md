@@ -1,36 +1,61 @@
 # vn-charcount (`vncc`)
 
-Modular, engine-aware Japanese character counter for Visual Novels—built for counting new or unindexed titles consistently with Jiten / JPDB / TMW conventions.
+Modular, engine-aware Japanese character counter for Visual Novels written in Rust—built for counting new or unindexed titles consistently with Jiten / JPDB / TMW conventions.
+
+## Workspace Crates
+
+- **`crates/vncc-core`** ([MIT](LICENSE)): Reusable sync Rust library (`count_path`, `parse_path`, `detect_engines`, `list_engines`, `rayon` parallelism, `Arc<AtomicBool>` cancellation, progress callbacks, and `serde`-serializable `CountReport`).
+- **`crates/vncc-cli`**: Standalone `vncc` CLI binary (`clap` + `comfy-table`).
+- **`crates/vncc-gui`**: Standalone Windows `egui` / `eframe` desktop GUI (`vncc-gui`) with drag-and-drop, library scanning, sortable breakdowns, CSV/JSON export, Windows system Japanese font lookup, and an embedded SIL OFL fallback font (`BIZUDPGothic-Regular.ttf`).
 
 ## Features
 
-- **3-Stage Pipeline**: Engine Fingerprinting → Archive Extraction → Engine-Aware Script Parsing → Canonical Counting.
-- **21 Supported Engines**:
-  - **Phase 1 (MVP):** `siglus`, `artemis`, `tyrano`, `kirikiri_psb`, `kirikiri_kag`
-  - **Phase 2 (Gap Fillers):** `unity`, `bgi`, `willplus`, `yuris`
-  - **Phase 3 (Long Tail):** `renpy`, `catsystem2`, `nscripter`, `lucasystem`, `qlie`
-  - **Phase 6 (Library Additions):** `majiro`, `leaf`, `softpal`, `typemoon`, `kogado`, `lightvn`
-  - **Phase 13 (D.O. / IKURA):** `ikura` (`SM2MPX10` / `.ISF` / `SECRETFILTER100a`)
-- **External Unpacker Fallback (`--unpacker`)**: Automatically falls back to `GARbro.Console` (via `VNCC_GARBRO_CONSOLE` / [`tools/garbro_cli`](tools/garbro_cli/README.md)) or `arc_unpacker` (via `VNCC_ARC_UNPACKER`) when native extraction hits encrypted or custom-compressed archives.
+- **4-Stage Pipeline**: Engine Fingerprinting → Archive Extraction → Engine-Aware Script Parsing → Canonical Counting.
+- **21 Built-in Engines**:
+  - `siglus`, `artemis`, `tyrano`, `kirikiri_psb`, `kirikiri_kag`
+  - `unity` (native pure-Rust `UnityFS`/`UnityWeb`/`UnityRaw` + `SerializedFile` `TextAsset` reader supporting Naninovel `.nani`, Utage CSV/TSV, JSON, and `#MesName` `.txt`)
+  - `bgi`, `willplus`, `yuris`, `renpy`, `catsystem2`, `nscripter`, `lucasystem`, `qlie`
+  - `majiro`, `leaf`, `softpal`, `typemoon`, `kogado`, `lightvn`, `ikura`
+- **External Unpacker Fallback (`--unpacker`)**: Automatically falls back to `GARbro.Console` (via `VNCC_GARBRO_CONSOLE` / [`tools/garbro_cli`](tools/garbro_cli/README.md)) or `arc_unpacker` (via `VNCC_ARC_UNPACKER`), plus `siglus-ssu` when configured, for custom-encrypted archives.
 - **`--from-extracted` Escape Hatch**: Run parsers directly on manually unpacked script folders (e.g. via GARbro GUI or `KrkrExtract`) for games with custom DRM or `cxdec`.
 - **Canonical Counting Rules**: Counts Japanese dialogue, narration, and choices (kanji, kana, iteration marks, prolonged sound mark, and alphanumerics by default—disable with `--no-include-alnum`) while excluding speaker names, furigana/ruby, punctuation, whitespace, and non-story scripts.
-- **Multi-Core Acceleration**: Parallelizes decompression and parsing across CPU cores (via `ProcessPoolExecutor` and sharded `siglus-ssu` workers) with deterministic ordering.
-- **Optional PySide6 Desktop GUI**: Launch with `vncc gui` or windowless `vncc-gui` for folder drag-and-drop, full library scanning, sortable breakdowns, and CSV/JSON export.
-- **Audit Mode**: `--by-file` and `--debug-sample` surface per-file counts alongside sampled counted and skipped Japanese lines.
+- **Multi-Core Acceleration**: Parallelizes decompression and script parsing via `rayon` with deterministic ordering.
 
-## Installation
+## Using `vncc-core` as a Library
 
-```bash
-pip install -e .
+Add `vncc-core` to your `Cargo.toml` via path or git dependency:
+
+```toml
+[dependencies]
+vncc-core = { git = "https://github.com/albaraa17/vn-charcount" }
 ```
 
-Optional backends and desktop GUI:
+```rust
+use std::path::Path;
+use vncc_core::{count_path, CountOptions};
 
-```bash
-pip install -e ".[siglus,unity,pe,gui]"
+fn main() -> vncc_core::Result<()> {
+    let report = count_path(Path::new(r"D:\VNs\SomeGame"), &CountOptions::new())?;
+    println!("{} total={}", report.engine_id, report.total_chars);
+    Ok(())
+}
 ```
 
-## Usage
+## Building from Source
+
+Requires the Rust toolchain (`cargo`):
+
+```powershell
+# Run workspace tests
+cargo test --workspace
+
+# Build optimized release binaries (`target/release/vncc.exe` & `target/release/vncc-gui.exe`)
+cargo build --release --workspace
+# Or run:
+.\packaging\build_exe.ps1
+```
+
+## CLI Usage
 
 ```bash
 # Auto-detect engine, unpack scripts to a temp dir, parse, and count
@@ -42,8 +67,8 @@ vncc count "D:\VNs\EncryptedGame" --unpacker auto
 # Count from an already-unpacked script folder
 vncc count "D:\VNs\unpacked_scripts" --engine siglus --from-extracted
 
-# Show per-file breakdown and sample counted/skipped Japanese lines
-vncc count "D:\VNs\SomeGame" --by-file --debug-sample 20
+# Show heuristic route/group and per-file breakdowns + samples
+vncc count "D:\VNs\SomeGame" --by-group --by-file --debug-sample 20
 
 # Export structured report to JSON
 vncc count "D:\VNs\SomeGame" --json report.json
@@ -54,17 +79,8 @@ vncc detect "D:\VNs\SomeGame"
 # List all supported engines and check tool availability
 vncc engines
 vncc doctor
-
-# Launch the desktop GUI (or run windowless `vncc-gui`)
-vncc gui
-vncc gui "D:\VNs\SomeGame"
 ```
 
-## Building Standalone `.exe`
+## Desktop GUI
 
-To bundle a portable single-file Windows executable (`dist\vncc-gui.exe`):
-
-```powershell
-pip install -e ".[gui,build]"
-.\packaging\build_exe.ps1
-```
+Launch `vncc-gui` directly (or pass initial VN folders as arguments: `vncc-gui "D:\VNs\SomeGame"`).
