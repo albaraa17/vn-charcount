@@ -58,3 +58,12 @@ vncc doctor
 vncc gui
 vncc gui "D:\VNs\SomeGame"
 ```
+
+## Building Standalone `.exe`
+
+To bundle a portable single-file Windows executable (`dist\vncc-gui.exe`):
+
+```powershell
+pip install -e ".[gui,build]"
+.\packaging\build_exe.ps1
+```

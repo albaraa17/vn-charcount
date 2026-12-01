@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -18,6 +19,9 @@ def run_tool(
     timeout: int = 300,
 ) -> subprocess.CompletedProcess[str]:
     """Run an external CLI command capturing UTF-8 output safely on Windows."""
+    kwargs: dict[str, object] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd is not None else None,
@@ -27,4 +31,5 @@ def run_tool(
         errors="replace",
         timeout=timeout,
         check=False,
+        **kwargs,  # type: ignore[arg-type]
     )

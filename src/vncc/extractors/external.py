@@ -72,12 +72,25 @@ def find_garbro_console() -> str | None:
         if found:
             return found
 
-    repo_tools = Path(__file__).resolve().parents[3] / "tools" / "garbro_cli" / "bin"
-    if repo_tools.is_dir():
-        for cand_name in ("GarbroCli.exe", "GARbro.Console.exe", "GarbroCli.dll"):
-            matches = list(repo_tools.rglob(cand_name))
-            if matches:
-                return str(matches[0])
+    cand_names = ("GarbroCli.exe", "GARbro.Console.exe", "GarbroCli.dll")
+    bin_dirs: list[Path] = []
+    parents = Path(__file__).resolve().parents
+    if len(parents) > 3:
+        bin_dirs.append(parents[3] / "tools" / "garbro_cli" / "bin")
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        for cand_name in cand_names:
+            direct = exe_dir / cand_name
+            if direct.is_file():
+                return str(direct)
+        bin_dirs.append(exe_dir / "tools" / "garbro_cli" / "bin")
+
+    for bin_dir in bin_dirs:
+        if bin_dir.is_dir():
+            for cand_name in cand_names:
+                matches = list(bin_dir.rglob(cand_name))
+                if matches:
+                    return str(matches[0])
     return None
 
 
