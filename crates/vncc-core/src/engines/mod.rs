@@ -1,9 +1,17 @@
 pub mod artemis;
+pub mod bgi;
+pub mod catsystem2;
 pub mod kirikiri_common;
 pub mod kirikiri_kag;
 pub mod kirikiri_psb;
+pub mod lucasystem;
+pub mod nscripter;
+pub mod qlie;
+pub mod renpy;
 pub mod siglus;
 pub mod tyrano;
+pub mod willplus;
+pub mod yuris;
 
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -29,10 +37,18 @@ pub trait EnginePlugin: Send + Sync {
 }
 
 static ARTEMIS: artemis::ArtemisPlugin = artemis::ArtemisPlugin;
+static BGI: bgi::BgiPlugin = bgi::BgiPlugin;
+static CATSYSTEM2: catsystem2::CatSystem2Plugin = catsystem2::CatSystem2Plugin;
 static KIRIKIRI_KAG: kirikiri_kag::KirikiriKagPlugin = kirikiri_kag::KirikiriKagPlugin;
 static KIRIKIRI_PSB: kirikiri_psb::KirikiriPsbPlugin = kirikiri_psb::KirikiriPsbPlugin;
+static LUCASYSTEM: lucasystem::LucaSystemPlugin = lucasystem::LucaSystemPlugin;
+static NSCRIPTER: nscripter::NScripterPlugin = nscripter::NScripterPlugin;
+static QLIE: qlie::QliePlugin = qlie::QliePlugin;
+static RENPY: renpy::RenPyPlugin = renpy::RenPyPlugin;
 static SIGLUS: siglus::SiglusPlugin = siglus::SiglusPlugin;
 static TYRANO: tyrano::TyranoPlugin = tyrano::TyranoPlugin;
+static WILLPLUS: willplus::WillPlusPlugin = willplus::WillPlusPlugin;
+static YURIS: yuris::YurisPlugin = yuris::YurisPlugin;
 
 static ENGINES: &[&'static dyn EnginePlugin] = &[
     &SIGLUS,
@@ -40,6 +56,14 @@ static ENGINES: &[&'static dyn EnginePlugin] = &[
     &TYRANO,
     &KIRIKIRI_PSB,
     &KIRIKIRI_KAG,
+    &BGI,
+    &WILLPLUS,
+    &YURIS,
+    &RENPY,
+    &CATSYSTEM2,
+    &NSCRIPTER,
+    &LUCASYSTEM,
+    &QLIE,
 ];
 
 pub fn list_engines() -> &'static [&'static dyn EnginePlugin] {
