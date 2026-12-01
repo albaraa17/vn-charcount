@@ -89,6 +89,17 @@ FILE_COLUMNS = [
     "Extra",
 ]
 
+GROUP_COLUMNS = [
+    "Group",
+    "Files",
+    "Chars",
+    "Share",
+    "Dialogue",
+    "Narration",
+    "Lines",
+    "Top Speakers",
+]
+
 JOB_ID_ROLE = Qt.ItemDataRole.UserRole + 1
 
 DARK_STYLESHEET = """
@@ -411,7 +422,33 @@ class MainWindow(QMainWindow):
         summary_layout.addLayout(copy_sum_row)
         self.detail_tabs.addTab(summary_tab, "Summary")
 
-        # Tab 2: Files
+        # Tab 2: Groups (Est.)
+        groups_tab = QWidget(self.detail_tabs)
+        groups_layout = QVBoxLayout(groups_tab)
+        groups_layout.setContentsMargins(8, 8, 8, 8)
+        groups_layout.setSpacing(6)
+        self.groups_hint_label = QLabel(
+            "Heuristic grouping by folder & filename prefix (not exact for all engines).",
+            groups_tab,
+        )
+        self.groups_hint_label.setObjectName("DropHint")
+        self.groups_table = QTableWidget(0, len(GROUP_COLUMNS), groups_tab)
+        self.groups_table.setHorizontalHeaderLabels(GROUP_COLUMNS)
+        self.groups_table.setAlternatingRowColors(True)
+        self.groups_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.groups_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        gheader = self.groups_table.horizontalHeader()
+        for col in range(len(GROUP_COLUMNS) - 1):
+            gheader.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        gheader.setSectionResizeMode(len(GROUP_COLUMNS) - 1, QHeaderView.ResizeMode.Stretch)
+        gheader.setSortIndicator(2, Qt.SortOrder.DescendingOrder)
+        self.groups_table.setSortingEnabled(True)
+        self.groups_table.verticalHeader().setVisible(False)
+        groups_layout.addWidget(self.groups_hint_label)
+        groups_layout.addWidget(self.groups_table)
+        self.detail_tabs.addTab(groups_tab, "Groups (Est.)")
+
+        # Tab 3: Files
         files_tab = QWidget(self.detail_tabs)
         files_layout = QVBoxLayout(files_tab)
         files_layout.setContentsMargins(8, 8, 8, 8)
@@ -419,6 +456,8 @@ class MainWindow(QMainWindow):
         self.file_filter_edit = QLineEdit(files_tab)
         self.file_filter_edit.setPlaceholderText("Filter files...")
         self.file_filter_edit.textChanged.connect(self._refresh_files_tab)
+        self.files_subtotal_label = QLabel("", files_tab)
+        self.files_subtotal_label.setObjectName("DropHint")
         self.files_table = QTableWidget(0, len(FILE_COLUMNS), files_tab)
         self.files_table.setHorizontalHeaderLabels(FILE_COLUMNS)
         self.files_table.setAlternatingRowColors(True)
@@ -430,7 +469,9 @@ class MainWindow(QMainWindow):
         fheader.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for col in range(1, len(FILE_COLUMNS)):
             fheader.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        fheader.setSortIndicator(1, Qt.SortOrder.DescendingOrder)
         files_layout.addWidget(self.file_filter_edit)
+        files_layout.addWidget(self.files_subtotal_label)
         files_layout.addWidget(self.files_table)
         self.detail_tabs.addTab(files_tab, "Files")
 
@@ -945,13 +986,15 @@ class MainWindow(QMainWindow):
         rec = self._selected_record()
         if rec is None:
             self.summary_edit.setPlainText("")
-            self.files_table.setRowCount(0)
+            self._refresh_groups_tab()
+            self._refresh_files_tab()
             self.sample_counted_edit.setPlainText("")
             self.sample_skipped_edit.setPlainText("")
             self.warnings_edit.setPlainText("")
             return
 
         self.summary_edit.setPlainText(format_summary_text(rec))
+        self._refresh_groups_tab()
         self._refresh_files_tab()
 
         rep = rec.report
@@ -987,16 +1030,76 @@ class MainWindow(QMainWindow):
             "\n".join(warn_lines) if warn_lines else "No warnings or errors."
         )
 
+    def _refresh_groups_tab(self) -> None:
+        rec = self._selected_record()
+        if rec is None or rec.report is None:
+            self.groups_hint_label.setText(
+                "Heuristic grouping by folder & filename prefix (not exact for all engines)."
+            )
+            self.groups_table.setRowCount(0)
+            return
+
+        groups = rec.report.group_counts
+        if not groups:
+            self.groups_hint_label.setText("No route/section grouping detected for this title.")
+            self.groups_table.setRowCount(0)
+            return
+
+        self.groups_hint_label.setText(
+            f"Heuristic grouping ({len(groups)} estimated routes/sections by folder & filename prefix)."
+        )
+        was_sorting = self.groups_table.isSortingEnabled()
+        self.groups_table.setSortingEnabled(False)
+        try:
+            self.groups_table.setRowCount(len(groups))
+            for row, gc in enumerate(groups):
+                self.groups_table.setItem(row, 0, QTableWidgetItem(gc.group_name))
+
+                for col_offset, val in enumerate((gc.files, gc.chars), start=1):
+                    it = NumericTableItem(f"{val:,}", val)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    self.groups_table.setItem(row, col_offset, it)
+
+                share_item = NumericTableItem(f"{gc.share_pct:.1f}%", gc.share_pct)
+                share_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.groups_table.setItem(row, 3, share_item)
+
+                for col_offset, val in enumerate(
+                    (gc.dialogue_chars, gc.narration_chars, gc.lines), start=4
+                ):
+                    it = NumericTableItem(f"{val:,}", val)
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    self.groups_table.setItem(row, col_offset, it)
+
+                self.groups_table.setItem(row, 7, QTableWidgetItem(", ".join(gc.top_speakers)))
+        finally:
+            self.groups_table.setSortingEnabled(was_sorting)
+
     def _refresh_files_tab(self) -> None:
         rec = self._selected_record()
         if rec is None or rec.report is None:
+            self.files_subtotal_label.setText("")
             self.files_table.setRowCount(0)
             return
 
         needle = self.file_filter_edit.text().strip().casefold()
-        file_counts = rec.report.file_counts
-        if needle:
-            file_counts = [fc for fc in file_counts if needle in fc.source_file.casefold()]
+        all_files = rec.report.file_counts
+        file_counts = (
+            [fc for fc in all_files if needle in fc.source_file.casefold()]
+            if needle
+            else all_files
+        )
+
+        sum_chars = sum(fc.chars for fc in file_counts)
+        sum_dlg = sum(fc.dialogue_chars for fc in file_counts)
+        sum_nar = sum(fc.narration_chars for fc in file_counts)
+        sum_cho = sum(fc.choice_chars for fc in file_counts)
+        sum_lines = sum(fc.lines for fc in file_counts)
+        self.files_subtotal_label.setText(
+            f"Showing {len(file_counts):,} of {len(all_files):,} files · "
+            f"{sum_chars:,} chars ({sum_dlg:,} dialogue, {sum_nar:,} narration, {sum_cho:,} choices) · "
+            f"{sum_lines:,} lines"
+        )
 
         was_sorting = self.files_table.isSortingEnabled()
         self.files_table.setSortingEnabled(False)

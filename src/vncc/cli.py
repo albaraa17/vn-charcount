@@ -160,6 +160,11 @@ def count(
         "--by-file",
         help="Print per-file character breakdown.",
     ),
+    by_group: bool = typer.Option(
+        False,
+        "--by-group",
+        help="Print heuristic per-route / per-section character breakdown.",
+    ),
     top_files: int = typer.Option(
         25,
         "--top-files",
@@ -238,6 +243,32 @@ def count(
 
     for w in report.warnings:
         console.print(f"[yellow]Warning:[/yellow] {w}")
+
+    if by_group:
+        if report.group_counts:
+            gtable = Table(title="Estimated Route / Section Breakdown")
+            gtable.add_column("Group", style="cyan")
+            gtable.add_column("Files", justify="right")
+            gtable.add_column("Chars", justify="right")
+            gtable.add_column("Share", justify="right")
+            gtable.add_column("Dialogue", justify="right")
+            gtable.add_column("Narration", justify="right")
+            gtable.add_column("Lines", justify="right")
+            gtable.add_column("Top Speakers", style="white")
+            for gc in report.group_counts:
+                gtable.add_row(
+                    gc.group_name,
+                    f"{gc.files:,}",
+                    f"{gc.chars:,}",
+                    f"{gc.share_pct:.1f}%",
+                    f"{gc.dialogue_chars:,}",
+                    f"{gc.narration_chars:,}",
+                    f"{gc.lines:,}",
+                    ", ".join(gc.top_speakers),
+                )
+            console.print(gtable)
+        else:
+            console.print("[dim]No route/section grouping detected for this title.[/dim]")
 
     if by_file and report.file_counts:
         ftable = Table(title="Per-File Breakdown")

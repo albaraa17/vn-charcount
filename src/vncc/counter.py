@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 import re
 from typing import Literal
 
 from vncc.models import CountReport, FileCount, ParseResult
+from vncc.utils.grouping import group_file_counts, normalize_speaker_name
 
 CountProfile = Literal["default", "with-speakers", "raw"]
 VALID_PROFILES: tuple[CountProfile, ...] = ("default", "with-speakers", "raw")
@@ -134,10 +135,16 @@ def count_parse_result(
 
     sample_counted: list[dict[str, str]] = []
     sample_skipped: list[dict[str, str]] = []
+    dialogue_speakers: dict[str, Counter[str]] = defaultdict(Counter)
+    fallback_speakers: dict[str, Counter[str]] = defaultdict(Counter)
 
     for unit in result.units:
         if unit.language != "ja":
             continue
+        if unit.kind == "speaker" and (include_extra or not unit.is_extra):
+            spk = normalize_speaker_name(unit.text)
+            if spk:
+                fallback_speakers[unit.source_file][spk] += 1
         if unit.kind not in allowed_kinds:
             continue
 
@@ -145,6 +152,11 @@ def count_parse_result(
         n = count_chars_in_text(cleaned, profile=profile, include_alnum=include_alnum)
         if n <= 0:
             continue
+
+        if unit.kind == "dialogue" and unit.speaker and (include_extra or not unit.is_extra):
+            spk = normalize_speaker_name(unit.speaker)
+            if spk:
+                dialogue_speakers[unit.source_file][spk] += 1
 
         if unit.is_extra:
             extra_chars += n
@@ -219,6 +231,17 @@ def count_parse_result(
         )
     ]
 
+    speaker_counts_by_file = {
+        fc.source_file: dialogue_speakers[fc.source_file] or fallback_speakers[fc.source_file]
+        for fc in file_counts
+        if dialogue_speakers.get(fc.source_file) or fallback_speakers.get(fc.source_file)
+    }
+    group_counts = group_file_counts(
+        file_counts,
+        speaker_counts_by_file,
+        include_extra=include_extra,
+    )
+
     total_chars = main_chars + extra_chars if include_extra else main_chars
 
     return CountReport(
@@ -236,6 +259,7 @@ def count_parse_result(
         unique_kanji=len(kanji_set),
         line_count=line_count,
         file_counts=file_counts,
+        group_counts=group_counts,
         warnings=list(result.warnings),
         skipped_jp_count=skipped_jp_count,
         sample_counted=sample_counted,

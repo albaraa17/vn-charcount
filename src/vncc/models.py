@@ -66,6 +66,20 @@ class FileCount:
 
 
 @dataclass(slots=True)
+class GroupCount:
+    group_name: str
+    files: int
+    chars: int
+    dialogue_chars: int
+    narration_chars: int
+    choice_chars: int
+    lines: int
+    share_pct: float
+    top_speakers: list[str] = field(default_factory=list)
+    is_extra: bool = False
+
+
+@dataclass(slots=True)
 class CountReport:
     engine_id: str
     engine_name: str
@@ -81,6 +95,7 @@ class CountReport:
     unique_kanji: int
     line_count: int
     file_counts: list[FileCount] = field(default_factory=list)
+    group_counts: list[GroupCount] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     skipped_jp_count: int = 0
     sample_counted: list[dict[str, str]] = field(default_factory=list)
