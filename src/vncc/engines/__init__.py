@@ -28,6 +28,7 @@ def load_builtin_engines() -> None:
     from vncc.engines.artemis import ArtemisPlugin
     from vncc.engines.bgi import BgiPlugin
     from vncc.engines.catsystem2 import CatSystem2Plugin
+    from vncc.engines.ikura import IkuraPlugin
     from vncc.engines.kirikiri_kag import KirikiriKagPlugin
     from vncc.engines.kirikiri_psb import KirikiriPsbPlugin
     from vncc.engines.kogado import KogadoPlugin
@@ -67,6 +68,7 @@ def load_builtin_engines() -> None:
         TypeMoonPlugin(),
         KogadoPlugin(),
         LightVnPlugin(),
+        IkuraPlugin(),
     ):
         register_engine(plugin)
 

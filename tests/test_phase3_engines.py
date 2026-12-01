@@ -184,6 +184,29 @@ class Phase3EngineTests(unittest.TestCase):
             self.assertEqual(rep.choice_chars, 5)
             self.assertEqual(rep.skipped_jp_count, 1)  # ^bg("青空")
 
+    def test_qlie_backslash_commands_comma_select_and_speaker_reset(self) -> None:
+        s_script = (
+            '\\sub,@@!Movie,"映像.mpg"\n'
+            '\\jmp,@@TOP,"Scenario\\本編\\C00_01A.s"\n'
+            "％v_yuu0001\n"
+            "【大蔵遊星】\n"
+            "「動かないでください」[n]\n"
+            "\u3000突如。[n]\n"
+            "^select,ユルシュールと採寸,瑞穂と採寸\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ch02.s").write_text(s_script, encoding="cp932")
+
+            rep = run_count(root, from_extracted=True, sample_size=10)
+            self.assertEqual(rep.engine_id, "qlie")
+            # 動かないでください (9) + 突如 (2) + ユルシュールと採寸 (9) + 瑞穂と採寸 (5) = 25
+            self.assertEqual(rep.total_chars, 25)
+            self.assertEqual(rep.dialogue_chars, 9)
+            self.assertEqual(rep.narration_chars, 2)
+            self.assertEqual(rep.choice_chars, 14)
+            self.assertEqual(rep.skipped_jp_count, 2)  # \sub and \jmp
+
     def test_cli_live_count_all_14_engines_listed(self) -> None:
         runner = CliRunner()
         res_eng = runner.invoke(app, ["engines"])

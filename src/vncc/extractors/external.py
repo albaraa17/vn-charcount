@@ -83,7 +83,12 @@ def find_garbro_console() -> str | None:
             direct = exe_dir / cand_name
             if direct.is_file():
                 return str(direct)
-        bin_dirs.append(exe_dir / "tools" / "garbro_cli" / "bin")
+        bin_dirs.extend(
+            [
+                exe_dir / "tools" / "garbro_cli" / "bin",
+                exe_dir.parent / "tools" / "garbro_cli" / "bin",
+            ]
+        )
 
     for bin_dir in bin_dirs:
         if bin_dir.is_dir():

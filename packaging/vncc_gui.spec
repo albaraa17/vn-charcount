@@ -10,6 +10,7 @@ HIDDEN_IMPORTS = [
     "vncc.engines.artemis",
     "vncc.engines.bgi",
     "vncc.engines.catsystem2",
+    "vncc.engines.ikura",
     "vncc.engines.kirikiri_common",
     "vncc.engines.kirikiri_kag",
     "vncc.engines.kirikiri_psb",

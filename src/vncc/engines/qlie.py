@@ -17,7 +17,10 @@ _QLIE_RUBY_RE = re.compile(r"\[rb,([^,\]]+),([^\]]+)\]", re.IGNORECASE)
 _QLIE_TAG_RE = re.compile(r"\[[^\[\]\r\n]+\]")
 _QLIE_SPEAKER_RE = re.compile(r"^【([^】\r\n]+)】(.*)$")
 _QLIE_SELECT_RE = re.compile(r"^\^(?:select|sel)\s*\((.*)\)$", re.IGNORECASE)
+_QLIE_SELECT_COMMA_RE = re.compile(r"^\^(?:select|sel)\s*,\s*(.+)$", re.IGNORECASE)
 _QUOTED_STR_RE = re.compile(r'"([^"]*)"')
+_QUOTE_OPEN = ("「", "『", "（")
+_QUOTE_CLOSE = ("」", "』", "）")
 
 
 def _clean_qlie_text(text: str) -> str:
@@ -111,15 +114,34 @@ class QliePlugin(EnginePlugin):
             current_speaker: str | None = None
 
             for raw_line in content.splitlines():
-                line = raw_line.split("//", 1)[0].strip()
-                if not line or line.startswith("@"):
+                raw_no_comment = raw_line.split("//", 1)[0]
+                line = raw_no_comment.strip()
+                if not line or line.startswith(("@", "％", "%")):
+                    continue
+
+                if line.startswith("\\"):
+                    current_speaker = None
+                    if has_japanese(line):
+                        skipped.append(
+                            SkippedUnit(source_file=rel, text=line, reason="qlie_cmd")
+                        )
                     continue
 
                 if line.startswith("^"):
+                    current_speaker = None
                     m_sel = _QLIE_SELECT_RE.match(line)
                     if m_sel:
                         for q in _QUOTED_STR_RE.findall(m_sel.group(1)):
                             c_txt = _clean_qlie_text(q)
+                            if c_txt and has_japanese(c_txt):
+                                units.append(
+                                    ScriptUnit(
+                                        source_file=rel, kind="choice", text=c_txt, is_extra=extra
+                                    )
+                                )
+                    elif m_comma := _QLIE_SELECT_COMMA_RE.match(line):
+                        for part in m_comma.group(1).split(","):
+                            c_txt = _clean_qlie_text(part.strip().strip("\"'"))
                             if c_txt and has_japanese(c_txt):
                                 units.append(
                                     ScriptUnit(
@@ -157,18 +179,26 @@ class QliePlugin(EnginePlugin):
                                 is_extra=extra,
                             )
                         )
+                        if rest.endswith(_QUOTE_CLOSE):
+                            current_speaker = None
                     continue
+
+                if raw_no_comment.lstrip(" \t").startswith("\u3000") and not line.startswith(_QUOTE_OPEN):
+                    current_speaker = None
 
                 cleaned = _clean_qlie_text(line)
                 if cleaned and has_japanese(cleaned):
+                    is_dlg = bool(current_speaker) or cleaned.startswith(_QUOTE_OPEN)
                     units.append(
                         ScriptUnit(
                             source_file=rel,
-                            kind="dialogue" if current_speaker else "narration",
+                            kind="dialogue" if is_dlg else "narration",
                             text=cleaned,
-                            speaker=current_speaker,
+                            speaker=current_speaker if is_dlg else None,
                             is_extra=extra,
                         )
                     )
+                    if current_speaker and cleaned.endswith(_QUOTE_CLOSE):
+                        current_speaker = None
 
         return ParseResult(units=units, skipped=skipped)
