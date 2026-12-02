@@ -1,5 +1,6 @@
 use regex::Regex;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -269,6 +270,87 @@ fn build_command(bin_path: &str, args: Vec<String>) -> Vec<String> {
     }
 }
 
+fn is_garbro_cli_bin(bin_path: &str) -> bool {
+    Path::new(bin_path)
+        .file_name()
+        .is_some_and(|n| {
+            let low = n.to_string_lossy().to_ascii_lowercase();
+            low == "garbrocli.exe" || low == "garbrocli.dll"
+        })
+}
+
+fn clean_win_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+/// Extract multiple `(archive, out_dir)` pairs using `GarbroCli.exe batch` in a single `.NET`
+/// process (falling back to individual invocations for third-party `GARbro.Console.exe`).
+pub fn extract_archives_with_garbro_batch(
+    bin_path: &str,
+    pairs: &[(PathBuf, PathBuf)],
+) -> bool {
+    if pairs.is_empty() {
+        return false;
+    }
+
+    if pairs.len() > 1 && is_garbro_cli_bin(bin_path) {
+        if let Ok(mut tmp) = tempfile::Builder::new().prefix("vncc_gb_").suffix(".tsv").tempfile() {
+            let mut ok_write = true;
+            for (arc, out_dir) in pairs {
+                if std::fs::create_dir_all(out_dir).is_err() {
+                    continue;
+                }
+                if writeln!(tmp, "{}\t{}", clean_win_path(arc), clean_win_path(out_dir)).is_err() {
+                    ok_write = false;
+                    break;
+                }
+            }
+            if ok_write && tmp.flush().is_ok() {
+                let manifest = tmp.into_temp_path();
+                let cmd = build_command(
+                    bin_path,
+                    vec!["batch".to_string(), clean_win_path(&manifest)],
+                );
+                let timeout_secs = (pairs.len() as u64 * 30).clamp(180, 600);
+                let _ = run_tool(&cmd, None, Duration::from_secs(timeout_secs));
+                return pairs.iter().any(|(_, out_dir)| {
+                    WalkDir::new(out_dir)
+                        .into_iter()
+                        .flatten()
+                        .any(|e| e.file_type().is_file())
+                });
+            }
+        }
+    }
+
+    let mut extracted_any = false;
+    for (arc, sub_out) in pairs {
+        if std::fs::create_dir_all(sub_out).is_err() {
+            continue;
+        }
+        let args = vec![
+            "x".to_string(),
+            "-o".to_string(),
+            sub_out.to_string_lossy().into_owned(),
+            arc.to_string_lossy().into_owned(),
+        ];
+        let cmd = build_command(bin_path, args);
+        let Ok(res) = run_tool(&cmd, None, Duration::from_secs(300)) else {
+            continue;
+        };
+        if res.success()
+            && WalkDir::new(sub_out)
+                .into_iter()
+                .flatten()
+                .any(|e| e.file_type().is_file())
+        {
+            extracted_any = true;
+        }
+    }
+    extracted_any
+}
+
 pub fn clear_dir(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
@@ -317,38 +399,42 @@ pub fn extract_with_external(
 
     for (backend_name, bin_path) in backends {
         clear_dir(work_dir);
-        let mut extracted_any = false;
-        for (idx, arc) in archives.iter().enumerate() {
-            let sub_out = work_dir.join(format!("arc_{idx:02}_{}", stem_of(arc)));
-            if std::fs::create_dir_all(&sub_out).is_err() {
-                continue;
-            }
-            let args = if backend_name == "garbro" {
-                vec![
-                    "x".to_string(),
-                    "-o".to_string(),
-                    sub_out.to_string_lossy().into_owned(),
-                    arc.to_string_lossy().into_owned(),
-                ]
-            } else {
-                vec![
+        let pairs: Vec<(PathBuf, PathBuf)> = archives
+            .iter()
+            .enumerate()
+            .map(|(idx, arc)| {
+                let sub_out = work_dir.join(format!("arc_{idx:02}_{}", stem_of(arc)));
+                (arc.clone(), sub_out)
+            })
+            .collect();
+
+        let extracted_any = if backend_name == "garbro" {
+            extract_archives_with_garbro_batch(&bin_path, &pairs)
+        } else {
+            let mut any = false;
+            for (arc, sub_out) in &pairs {
+                if std::fs::create_dir_all(sub_out).is_err() {
+                    continue;
+                }
+                let args = vec![
                     format!("--out={}", sub_out.to_string_lossy()),
                     arc.to_string_lossy().into_owned(),
-                ]
-            };
-            let cmd = build_command(&bin_path, args);
-            let Ok(res) = run_tool(&cmd, None, Duration::from_secs(300)) else {
-                continue;
-            };
-            if res.success()
-                && WalkDir::new(&sub_out)
-                    .into_iter()
-                    .flatten()
-                    .any(|e| e.file_type().is_file())
-            {
-                extracted_any = true;
+                ];
+                let cmd = build_command(&bin_path, args);
+                let Ok(res) = run_tool(&cmd, None, Duration::from_secs(300)) else {
+                    continue;
+                };
+                if res.success()
+                    && WalkDir::new(sub_out)
+                        .into_iter()
+                        .flatten()
+                        .any(|e| e.file_type().is_file())
+                {
+                    any = true;
+                }
             }
-        }
+            any
+        };
         if extracted_any {
             return Some((work_dir.to_path_buf(), backend_name));
         }

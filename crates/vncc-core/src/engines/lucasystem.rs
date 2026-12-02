@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -71,7 +72,7 @@ fn sanitize_pak_name(raw_name: &str, fallback_idx: usize) -> String {
     cleaned
 }
 
-fn unpack_luca_pak(pak_path: &Path, out_dir: &Path) -> Result<Vec<PathBuf>> {
+fn read_luca_pak_in_memory(pak_path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let pak_name = pak_path.file_name().unwrap_or_default().to_string_lossy();
     let data = std::fs::read(pak_path)?;
     if data.len() < 0x28 {
@@ -119,8 +120,7 @@ fn unpack_luca_pak(pak_path: &Path, out_dir: &Path) -> Result<Vec<PathBuf>> {
         )));
     }
 
-    std::fs::create_dir_all(out_dir)?;
-    let mut written = Vec::new();
+    let mut out = Vec::new();
     let mut used_names: HashSet<String> = HashSet::new();
 
     for idx in 0..count {
@@ -143,15 +143,25 @@ fn unpack_luca_pak(pak_path: &Path, out_dir: &Path) -> Result<Vec<PathBuf>> {
             safe_name = format!("{stem}_{idx:04}.lsc");
         }
         used_names.insert(safe_name.to_ascii_lowercase());
-        let dst = out_dir.join(&safe_name);
-        std::fs::write(&dst, &data[byte_off..byte_off + length])?;
-        written.push(dst);
+        out.push((safe_name, data[byte_off..byte_off + length].to_vec()));
     }
 
-    if written.is_empty() {
+    if out.is_empty() {
         return Err(VnccError::Extraction(format!(
             "No valid script entries found in LucaSystem archive {pak_name}. Extract externally and pass --from-extracted."
         )));
+    }
+    Ok(out)
+}
+
+fn unpack_luca_pak(pak_path: &Path, out_dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = read_luca_pak_in_memory(pak_path)?;
+    std::fs::create_dir_all(out_dir)?;
+    let mut written = Vec::with_capacity(entries.len());
+    for (safe_name, payload) in entries {
+        let dst = out_dir.join(&safe_name);
+        std::fs::write(&dst, payload)?;
+        written.push(dst);
     }
     Ok(written)
 }
@@ -432,16 +442,33 @@ impl EnginePlugin for LucaSystemPlugin {
             p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lsc"))
         });
         if !lsc_files.is_empty() {
+            let jobs: Vec<(PathBuf, String, bool)> = lsc_files
+                .into_iter()
+                .filter_map(|p| {
+                    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+                    if stem.starts_with('_') {
+                        return None;
+                    }
+                    let rel = rel_posix(script_dir, &p);
+                    let extra = is_extra_script(&rel);
+                    Some((p, rel, extra))
+                })
+                .collect();
+
+            let parse_one = |(p, rel, extra): &(PathBuf, String, bool)| -> Result<Vec<ScriptUnit>> {
+                let bytes = std::fs::read(p)?;
+                Ok(parse_luca_bytecode(&bytes, rel, *extra))
+            };
+
+            let res: Vec<Result<Vec<ScriptUnit>>> = if jobs.len() >= 4 {
+                jobs.par_iter().map(parse_one).collect()
+            } else {
+                jobs.iter().map(parse_one).collect()
+            };
+
             let mut units = Vec::new();
-            for p in lsc_files {
-                let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-                if stem.starts_with('_') {
-                    continue;
-                }
-                let rel = rel_posix(script_dir, &p);
-                let extra = is_extra_script(&rel);
-                let bytes = std::fs::read(&p)?;
-                units.extend(parse_luca_bytecode(&bytes, &rel, extra));
+            for item in res {
+                units.extend(item?);
             }
             return Ok(ParseResult {
                 units,
@@ -524,5 +551,53 @@ impl EnginePlugin for LucaSystemPlugin {
             skipped,
             warnings: Vec::new(),
         })
+    }
+
+    fn parse_game_in_memory(&self, game_dir: &Path) -> Option<Result<ParseResult>> {
+        if self.can_parse_extracted(game_dir) {
+            return Some(self.parse(game_dir));
+        }
+        let ctx = ScanContext::new(game_dir);
+        let paks = ctx.find_by_name("SCRIPT.PAK");
+        let pak = paks.first()?;
+        let Ok(mut entries) = read_luca_pak_in_memory(pak) else {
+            return None;
+        };
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let jobs: Vec<(String, Vec<u8>, bool)> = entries
+            .into_iter()
+            .filter_map(|(rel, bytes)| {
+                let stem = Path::new(&rel)
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                if stem.starts_with('_') {
+                    return None;
+                }
+                let extra = is_extra_script(&rel);
+                Some((rel, bytes, extra))
+            })
+            .collect();
+
+        let parse_one = |(rel, bytes, extra): &(String, Vec<u8>, bool)| -> Vec<ScriptUnit> {
+            parse_luca_bytecode(bytes, rel, *extra)
+        };
+        let res: Vec<Vec<ScriptUnit>> = if jobs.len() >= 4 {
+            jobs.par_iter().map(parse_one).collect()
+        } else {
+            jobs.iter().map(parse_one).collect()
+        };
+
+        let mut units = Vec::new();
+        for u in res {
+            units.extend(u);
+        }
+
+        Some(Ok(ParseResult {
+            units,
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+        }))
     }
 }

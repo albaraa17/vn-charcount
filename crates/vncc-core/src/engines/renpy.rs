@@ -1,4 +1,5 @@
 use flate2::read::ZlibDecoder;
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs::File;
@@ -703,19 +704,17 @@ impl EnginePlugin for RenPyPlugin {
             });
         }
 
-        let mut char_map: HashMap<String, String> = HashMap::new();
-        let mut file_texts: Vec<(String, String)> = Vec::new();
-        let mut warnings = Vec::new();
+        let read_jobs: Vec<(PathBuf, String)> = rpy_files
+            .into_iter()
+            .map(|p| {
+                let rel = rel_posix(script_dir, &p);
+                (p, rel)
+            })
+            .collect();
 
-        for p in rpy_files {
-            let rel = rel_posix(script_dir, &p);
-            let content = match read_text_file(&p) {
-                Ok(t) => t,
-                Err(e) => {
-                    warnings.push(format!("Failed reading {rel}: {e}"));
-                    continue;
-                }
-            };
+        let read_one = |(p, rel): &(PathBuf, String)| -> std::result::Result<(String, String, Vec<(String, String)>), String> {
+            let content = read_text_file(p).map_err(|e| format!("Failed reading {rel}: {e}"))?;
+            let mut defs = Vec::new();
             for line in content.lines() {
                 if let Some(caps) = DEFINE_CHAR_RE.captures(line) {
                     let var_name = caps[1].to_string();
@@ -725,16 +724,37 @@ impl EnginePlugin for RenPyPlugin {
                         .map_or("", |m| m.as_str());
                     let disp = strip_renpy_markup(raw_disp);
                     if !disp.is_empty() {
-                        char_map.insert(var_name, disp);
+                        defs.push((var_name, disp));
                     }
                 }
             }
-            file_texts.push((rel, content));
+            Ok((rel.clone(), content, defs))
+        };
+
+        let loaded: Vec<_> = if read_jobs.len() >= 4 {
+            read_jobs.par_iter().map(read_one).collect()
+        } else {
+            read_jobs.iter().map(read_one).collect()
+        };
+
+        let mut char_map: HashMap<String, String> = HashMap::new();
+        let mut file_texts: Vec<(String, String)> = Vec::new();
+        let mut warnings = Vec::new();
+        for item in loaded {
+            match item {
+                Ok((rel, content, defs)) => {
+                    for (k, v) in defs {
+                        char_map.insert(k, v);
+                    }
+                    file_texts.push((rel, content));
+                }
+                Err(w) => warnings.push(w),
+            }
         }
 
-        let mut units = Vec::new();
-        for (rel, content) in file_texts {
-            let extra = is_extra_script(&rel);
+        let parse_one = |(rel, content): &(String, String)| -> Vec<ScriptUnit> {
+            let extra = is_extra_script(rel);
+            let mut out = Vec::new();
             let mut menu_indent: Option<usize> = None;
 
             for raw_line in content.lines() {
@@ -759,7 +779,7 @@ impl EnginePlugin for RenPyPlugin {
                         if let Some(caps) = MENU_CHOICE_RE.captures(line) {
                             let ch_txt = strip_renpy_markup(&caps[1]);
                             if !ch_txt.is_empty() && has_japanese(&ch_txt) {
-                                units.push(
+                                out.push(
                                     ScriptUnit::ja(rel.clone(), UnitKind::Choice, ch_txt)
                                         .with_extra(extra),
                                 );
@@ -787,14 +807,14 @@ impl EnginePlugin for RenPyPlugin {
                         .unwrap_or_else(|| strip_renpy_markup(&raw_spk));
                     let dlg = strip_renpy_markup(&caps[3]);
                     if !spk.is_empty() && has_japanese(&spk) {
-                        units.push(
+                        out.push(
                             ScriptUnit::ja(rel.clone(), UnitKind::Speaker, spk.clone())
                                 .with_speaker(Some(spk.clone()))
                                 .with_extra(extra),
                         );
                     }
                     if !dlg.is_empty() && has_japanese(&dlg) {
-                        units.push(
+                        out.push(
                             ScriptUnit::ja(rel.clone(), UnitKind::Dialogue, dlg)
                                 .with_speaker(if spk.is_empty() { None } else { Some(spk) })
                                 .with_extra(extra),
@@ -806,12 +826,23 @@ impl EnginePlugin for RenPyPlugin {
                 if let Some(caps) = NARRATION_RE.captures(line) {
                     let nar = strip_renpy_markup(&caps[1]);
                     if !nar.is_empty() && has_japanese(&nar) {
-                        units.push(
+                        out.push(
                             ScriptUnit::ja(rel.clone(), UnitKind::Narration, nar).with_extra(extra),
                         );
                     }
                 }
             }
+            out
+        };
+
+        let parsed: Vec<Vec<ScriptUnit>> = if file_texts.len() >= 4 {
+            file_texts.par_iter().map(parse_one).collect()
+        } else {
+            file_texts.iter().map(parse_one).collect()
+        };
+        let mut units = Vec::new();
+        for u in parsed {
+            units.extend(u);
         }
 
         Ok(ParseResult {

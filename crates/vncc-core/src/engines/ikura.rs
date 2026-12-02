@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -572,20 +573,42 @@ impl EnginePlugin for IkuraPlugin {
             )));
         }
 
+        let jobs: Vec<(PathBuf, String)> = isf_files
+            .into_iter()
+            .map(|p| {
+                let rel = rel_posix(script_dir, &p);
+                (p, rel)
+            })
+            .collect();
+
+        let parse_one = |(isf, rel): &(PathBuf, String)| -> std::result::Result<(bool, Vec<ScriptUnit>, Vec<String>), String> {
+            let raw = std::fs::read(isf).map_err(|e| format!("Failed reading {rel}: {e}"))?;
+            let mut u = Vec::new();
+            let mut w = Vec::new();
+            let ok = parse_isf_bytes(&raw, rel, &mut u, &mut w);
+            Ok((ok, u, w))
+        };
+
+        let results: Vec<_> = if jobs.len() >= 4 {
+            jobs.par_iter().map(parse_one).collect()
+        } else {
+            jobs.iter().map(parse_one).collect()
+        };
+
         let mut units = Vec::new();
         let skipped = Vec::new();
         let mut warnings = Vec::new();
         let mut parsed_any = false;
-
-        for isf in isf_files {
-            let rel = rel_posix(script_dir, &isf);
-            match std::fs::read(&isf) {
-                Ok(raw) => {
-                    if parse_isf_bytes(&raw, &rel, &mut units, &mut warnings) {
+        for res in results {
+            match res {
+                Ok((ok, u, w)) => {
+                    if ok {
                         parsed_any = true;
                     }
+                    units.extend(u);
+                    warnings.extend(w);
                 }
-                Err(e) => warnings.push(format!("Failed reading {rel}: {e}")),
+                Err(msg) => warnings.push(msg),
             }
         }
 

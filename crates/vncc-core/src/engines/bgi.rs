@@ -399,41 +399,30 @@ fn read_c_string(buf: &[u8], offset: usize) -> String {
     decode_cp932(&buf[offset..end])
 }
 
-fn flush_dsc_jobs(dsc_jobs: &mut Vec<(Vec<u8>, PathBuf)>) -> Result<usize> {
+fn decode_dsc_batch(dsc_jobs: &[(Vec<u8>, String)]) -> Vec<(String, Vec<u8>)> {
     if dsc_jobs.is_empty() {
-        return Ok(0);
+        return Vec::new();
     }
     let total_bytes: usize = dsc_jobs.iter().map(|(raw, _)| raw.len()).sum();
-    let decode_one = |(raw, _): &(Vec<u8>, PathBuf)| -> Option<Vec<u8>> {
+    let decode_one = |(raw, rel): &(Vec<u8>, String)| -> Option<(String, Vec<u8>)> {
         let payload = decompress_bgi_dsc(raw, None, Some(SCRIPT_MAGIC)).ok()?;
         if payload.starts_with(SCRIPT_MAGIC) {
-            Some(payload)
+            Some((rel.clone(), payload))
         } else {
             None
         }
     };
 
-    let results: Vec<Option<Vec<u8>>> = if dsc_jobs.len() >= 8 && total_bytes >= 256 * 1024 {
-        dsc_jobs.par_iter().map(decode_one).collect()
-    } else {
-        dsc_jobs.iter().map(decode_one).collect()
-    };
-
-    let mut written = 0usize;
-    for ((_, out_path), maybe_payload) in dsc_jobs.iter().zip(results) {
-        if let Some(payload) = maybe_payload {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(out_path, payload)?;
-            written += 1;
-        }
-    }
-    dsc_jobs.clear();
-    Ok(written)
+    let results: Vec<Option<(String, Vec<u8>)>> =
+        if dsc_jobs.len() >= 8 && total_bytes >= 256 * 1024 {
+            dsc_jobs.par_iter().map(decode_one).collect()
+        } else {
+            dsc_jobs.iter().map(decode_one).collect()
+        };
+    results.into_iter().flatten().collect()
 }
 
-fn unpack_bgi_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
+fn read_bgi_arc_entries_in_memory(arc_path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let arc_name = arc_path.file_name().unwrap_or_default().to_string_lossy();
     let file_size = arc_path.metadata()?.len() as usize;
     if file_size < 16 {
@@ -470,8 +459,8 @@ fn unpack_bgi_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
     let mut table_bytes = vec![0u8; count * entry_size];
     fh.read_exact(&mut table_bytes)?;
 
-    let mut extracted = 0usize;
-    let mut dsc_jobs: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+    let mut out = Vec::new();
+    let mut dsc_jobs: Vec<(Vec<u8>, String)> = Vec::new();
     let mut dsc_bytes = 0usize;
 
     for i in 0..count {
@@ -522,10 +511,7 @@ fn unpack_bgi_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
         if safe_parts.is_empty() {
             continue;
         }
-        let mut out_path = dest_dir.to_path_buf();
-        for p in safe_parts {
-            out_path.push(p);
-        }
+        let rel_path = safe_parts.join("/");
 
         let payload = if head.starts_with(SCRIPT_MAGIC) {
             let mut full = Vec::with_capacity(size);
@@ -542,9 +528,10 @@ fn unpack_bgi_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
             raw_dsc.resize(size, 0);
             fh.read_exact(&mut raw_dsc[head_len..])?;
             dsc_bytes += raw_dsc.len();
-            dsc_jobs.push((raw_dsc, out_path));
+            dsc_jobs.push((raw_dsc, rel_path));
             if dsc_bytes >= 64 * 1024 * 1024 {
-                extracted += flush_dsc_jobs(&mut dsc_jobs)?;
+                out.extend(decode_dsc_batch(&dsc_jobs));
+                dsc_jobs.clear();
                 dsc_bytes = 0;
             }
             continue;
@@ -562,15 +549,27 @@ fn unpack_bgi_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
             full
         };
 
+        out.push((rel_path, payload));
+    }
+
+    out.extend(decode_dsc_batch(&dsc_jobs));
+    Ok(out)
+}
+
+fn unpack_bgi_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
+    let entries = read_bgi_arc_entries_in_memory(arc_path)?;
+    let count = entries.len();
+    for (rel_path, payload) in entries {
+        let mut out_path = dest_dir.to_path_buf();
+        for p in rel_path.split('/') {
+            out_path.push(p);
+        }
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&out_path, payload)?;
-        extracted += 1;
     }
-
-    extracted += flush_dsc_jobs(&mut dsc_jobs)?;
-    Ok(extracted)
+    Ok(count)
 }
 
 fn parse_bgi_script(raw_data: &[u8], rel: &str) -> (Vec<ScriptUnit>, Vec<SkippedUnit>, Vec<String>) {
@@ -906,5 +905,81 @@ impl EnginePlugin for BgiPlugin {
             skipped,
             warnings,
         })
+    }
+
+    fn parse_game_in_memory(&self, game_dir: &Path) -> Option<Result<ParseResult>> {
+        let ctx = ScanContext::new(game_dir);
+        let mut arcs = ctx.find_by_ext(".arc");
+        arcs.sort();
+
+        let mut extracted_total = 0usize;
+        let mut entries_map: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+        for arc in arcs {
+            let magic = ctx.peek_magic(&arc, 12);
+            if magic.as_slice() == ARC_V1_MAGIC || magic.as_slice() == ARC_V2_MAGIC {
+                let Ok(items) = read_bgi_arc_entries_in_memory(&arc) else {
+                    return None;
+                };
+                for (rel, payload) in items {
+                    extracted_total += 1;
+                    entries_map.insert(rel.to_ascii_lowercase(), (rel, payload));
+                }
+            }
+        }
+
+        if extracted_total == 0 {
+            if self.can_parse_extracted(game_dir) {
+                return Some(self.parse(game_dir));
+            }
+            return None;
+        }
+
+        let mut script_entries: Vec<(String, Vec<u8>)> = entries_map
+            .into_values()
+            .filter(|(_, bytes)| {
+                bytes.starts_with(SCRIPT_MAGIC)
+                    || bytes.starts_with(DSC_MAGIC)
+                    || looks_like_headerless_bgi_script(bytes)
+            })
+            .collect();
+        script_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if script_entries.is_empty() {
+            return Some(Ok(ParseResult {
+                warnings: vec![format!(
+                    "No BGI script files found in {}",
+                    game_dir.display()
+                )],
+                ..Default::default()
+            }));
+        }
+
+        let total_weight: usize = script_entries.iter().map(|(_, b)| b.len()).sum();
+        let batch: Vec<_> = if script_entries.len() >= 8 && total_weight >= 256 * 1024 {
+            script_entries
+                .par_iter()
+                .map(|(rel, b)| parse_bgi_script(b, rel))
+                .collect()
+        } else {
+            script_entries
+                .iter()
+                .map(|(rel, b)| parse_bgi_script(b, rel))
+                .collect()
+        };
+
+        let mut units = Vec::new();
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+        for (u, s, w) in batch {
+            units.extend(u);
+            skipped.extend(s);
+            warnings.extend(w);
+        }
+
+        Some(Ok(ParseResult {
+            units,
+            skipped,
+            warnings,
+        }))
     }
 }

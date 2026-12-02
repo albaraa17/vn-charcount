@@ -1,6 +1,6 @@
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::models::{
@@ -135,6 +135,49 @@ struct FileAccum {
     is_extra: bool,
 }
 
+/// Compact unique-kanji tracker backed by an 8 KB BMP bitset (`U+0000..=U+FFFF`)
+/// plus a small sorted fallback vector for non-BMP CJK Extension B+ ideographs.
+struct KanjiSet {
+    bmp: Box<[u64; 1024]>,
+    non_bmp: Vec<u32>,
+    count: usize,
+}
+
+impl KanjiSet {
+    fn new() -> Self {
+        Self {
+            bmp: vec![0u64; 1024]
+                .into_boxed_slice()
+                .try_into()
+                .expect("1024-word BMP bitset"),
+            non_bmp: Vec::new(),
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, ch: char) {
+        let cp = ch as u32;
+        if cp < 0x1_0000 {
+            let word_idx = (cp >> 6) as usize;
+            let bit = 1u64 << (cp & 63);
+            let word = &mut self.bmp[word_idx];
+            if (*word & bit) == 0 {
+                *word |= bit;
+                self.count += 1;
+            }
+        } else if !self.non_bmp.contains(&cp) {
+            self.non_bmp.push(cp);
+            self.count += 1;
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+}
+
 /// Aggregate normalized `ScriptUnit` entries into a canonical `CountReport`.
 #[allow(clippy::too_many_arguments)]
 pub fn count_parse_result(
@@ -156,7 +199,7 @@ pub fn count_parse_result(
     let mut choice_chars = 0usize;
     let mut speaker_chars = 0usize;
     let mut line_count = 0usize;
-    let mut kanji_set: HashSet<char> = HashSet::new();
+    let mut kanji_set = KanjiSet::new();
 
     let mut per_file: HashMap<String, FileAccum> = HashMap::new();
     let mut sample_counted: Vec<SampleCounted> = Vec::new();
@@ -328,5 +371,19 @@ pub fn count_parse_result(
         skipped_jp_count,
         sample_counted,
         sample_skipped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KanjiSet;
+
+    #[test]
+    fn kanji_set_tracks_bmp_and_non_bmp_without_duplicates() {
+        let mut ks = KanjiSet::new();
+        for ch in ['漢', '字', '々', '漢', '字', '\u{20000}', '\u{20000}', '\u{30000}'] {
+            ks.insert(ch);
+        }
+        assert_eq!(ks.len(), 5);
     }
 }

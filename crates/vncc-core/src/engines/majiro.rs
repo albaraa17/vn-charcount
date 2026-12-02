@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use regex::Regex;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -80,7 +81,7 @@ fn is_plausible_majiro_speaker(s: &str) -> bool {
     true
 }
 
-fn unpack_majiro_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
+fn read_majiro_arc_entries_in_memory(arc_path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let arc_name = arc_path.file_name().unwrap_or_default().to_string_lossy();
     let file_size = arc_path.metadata()?.len() as usize;
     if file_size < 28 {
@@ -130,7 +131,7 @@ fn unpack_majiro_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut extracted = 0usize;
+    let mut out = Vec::new();
     for i in 0..count.min(raw_names.len()) {
         let name = decode_bytes(raw_names[i])
             .replace('\\', "/")
@@ -184,19 +185,26 @@ fn unpack_majiro_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
         fh.seek(SeekFrom::Start(off as u64))?;
         let mut payload = vec![0u8; sz];
         fh.read_exact(&mut payload)?;
+        out.push((safe_parts.join("/"), payload));
+    }
 
+    Ok(out)
+}
+
+fn unpack_majiro_arc(arc_path: &Path, dest_dir: &Path) -> Result<usize> {
+    let entries = read_majiro_arc_entries_in_memory(arc_path)?;
+    let count = entries.len();
+    for (rel_path, payload) in entries {
         let mut out_path = dest_dir.to_path_buf();
-        for p in safe_parts {
+        for p in rel_path.split('/') {
             out_path.push(p);
         }
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&out_path, payload)?;
-        extracted += 1;
     }
-
-    Ok(extracted)
+    Ok(count)
 }
 
 fn parse_mjo_bytes(
@@ -583,17 +591,124 @@ impl EnginePlugin for MajiroPlugin {
             )));
         }
 
+        let jobs: Vec<(PathBuf, String)> = mjos
+            .into_iter()
+            .map(|p| {
+                let rel = rel_posix(script_dir, &p);
+                (p, rel)
+            })
+            .collect();
+
+        let parse_one = |(mjo, rel): &(PathBuf, String)| -> Result<(Vec<ScriptUnit>, Vec<SkippedUnit>)> {
+            let bytes = std::fs::read(mjo)?;
+            let mut u = Vec::new();
+            let mut s = Vec::new();
+            parse_mjo_bytes(&bytes, rel, &mut u, &mut s);
+            Ok((u, s))
+        };
+
+        let results: Vec<Result<_>> = if jobs.len() >= 4 {
+            jobs.par_iter().map(parse_one).collect()
+        } else {
+            jobs.iter().map(parse_one).collect()
+        };
+
         let mut units = Vec::new();
         let mut skipped = Vec::new();
-        for mjo in mjos {
-            let rel = rel_posix(script_dir, &mjo);
-            let bytes = std::fs::read(&mjo)?;
-            parse_mjo_bytes(&bytes, &rel, &mut units, &mut skipped);
+        for res in results {
+            let (u, s) = res?;
+            units.extend(u);
+            skipped.extend(s);
         }
         Ok(ParseResult {
             units,
             skipped,
             warnings: Vec::new(),
         })
+    }
+
+    fn parse_game_in_memory(&self, game_dir: &Path) -> Option<Result<ParseResult>> {
+        let ctx = ScanContext::new(game_dir);
+        let mut extracted_total = 0usize;
+        let mut entries_map: std::collections::HashMap<String, (String, Vec<u8>)> =
+            std::collections::HashMap::new();
+
+        let mut arcs = ctx.find_by_ext(".arc");
+        arcs.sort();
+        for arc in arcs {
+            let magic = ctx.peek_magic(&arc, 16);
+            if magic.as_slice() == ARC_V2_MAGIC || magic.as_slice() == ARC_V3_MAGIC {
+                let rel_parent = arc
+                    .strip_prefix(&ctx.root)
+                    .ok()
+                    .and_then(|r| r.parent())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let Ok(items) = read_majiro_arc_entries_in_memory(&arc) else {
+                    return None;
+                };
+                for (entry_rel, payload) in items {
+                    let full_rel = if rel_parent.is_empty() {
+                        entry_rel
+                    } else {
+                        format!("{rel_parent}/{entry_rel}")
+                    };
+                    extracted_total += 1;
+                    entries_map.insert(full_rel.to_ascii_lowercase(), (full_rel, payload));
+                }
+            }
+        }
+
+        for mjo in ctx.find_by_ext(".mjo") {
+            let Ok(payload) = std::fs::read(&mjo) else {
+                return None;
+            };
+            let rel = rel_posix(&ctx.root, &mjo);
+            extracted_total += 1;
+            entries_map.insert(rel.to_ascii_lowercase(), (rel, payload));
+        }
+
+        if extracted_total == 0 {
+            return None;
+        }
+
+        let mut mjo_jobs: Vec<(String, Vec<u8>)> = entries_map
+            .into_values()
+            .filter(|(rel, _)| rel.to_ascii_lowercase().ends_with(".mjo"))
+            .collect();
+        mjo_jobs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if mjo_jobs.is_empty() {
+            return Some(Ok(ParseResult::with_warning(format!(
+                "No .mjo files found in {}",
+                game_dir.display()
+            ))));
+        }
+
+        let parse_one = |(rel, bytes): &(String, Vec<u8>)| -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
+            let mut u = Vec::new();
+            let mut s = Vec::new();
+            parse_mjo_bytes(bytes, rel, &mut u, &mut s);
+            (u, s)
+        };
+
+        let results: Vec<_> = if mjo_jobs.len() >= 4 {
+            mjo_jobs.par_iter().map(parse_one).collect()
+        } else {
+            mjo_jobs.iter().map(parse_one).collect()
+        };
+
+        let mut units = Vec::new();
+        let mut skipped = Vec::new();
+        for (u, s) in results {
+            units.extend(u);
+            skipped.extend(s);
+        }
+
+        Some(Ok(ParseResult {
+            units,
+            skipped,
+            warnings: Vec::new(),
+        }))
     }
 }

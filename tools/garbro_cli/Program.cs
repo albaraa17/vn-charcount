@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using GameRes;
 
 namespace GarbroCli
@@ -18,9 +19,25 @@ namespace GarbroCli
 
         private static int Main(string[] args)
         {
+            if (args.Length >= 2 && string.Equals(args[0], "batch", StringComparison.OrdinalIgnoreCase))
+            {
+                string manifestPath = Path.GetFullPath(args[1]);
+                if (!File.Exists(manifestPath))
+                {
+                    Console.Error.WriteLine("Batch manifest not found: " + manifestPath);
+                    return 2;
+                }
+                string garbroDir = ResolveGarbroDir();
+                if (garbroDir == null)
+                    return 1;
+                RegisterAssemblyResolver(garbroDir);
+                return RunBatch(garbroDir, manifestPath);
+            }
+
             if (args.Length < 4 || args[0] != "x" || args[1] != "-o")
             {
                 Console.Error.WriteLine("Usage: GarbroCli.exe x -o <output_dir> <archive_path>");
+                Console.Error.WriteLine("       GarbroCli.exe batch <manifest_path>");
                 return 2;
             }
 
@@ -32,6 +49,18 @@ namespace GarbroCli
                 return 1;
             }
 
+            string singleGarbroDir = ResolveGarbroDir();
+            if (singleGarbroDir == null)
+                return 1;
+            RegisterAssemblyResolver(singleGarbroDir);
+
+            FormatCatalog catalog = InitializeCatalog(singleGarbroDir);
+            int extracted = ExtractArchive(catalog, outDir, archivePath);
+            return extracted > 0 ? 0 : 1;
+        }
+
+        private static string ResolveGarbroDir()
+        {
             string garbroDir = Environment.GetEnvironmentVariable("VNCC_GARBRO_DIR");
             if (string.IsNullOrWhiteSpace(garbroDir))
             {
@@ -44,20 +73,22 @@ namespace GarbroCli
             {
                 Console.Error.WriteLine(
                     "GameRes.dll not found in " + garbroDir + ". Set VNCC_GARBRO_DIR to your GARbro folder.");
-                return 1;
+                return null;
             }
+            return garbroDir;
+        }
 
+        private static void RegisterAssemblyResolver(string garbroDir)
+        {
             AppDomain.CurrentDomain.AssemblyResolve += delegate(object sender, ResolveEventArgs eventArgs)
             {
                 string simpleName = new AssemblyName(eventArgs.Name).Name + ".dll";
                 string candidate = Path.Combine(garbroDir, simpleName);
                 return File.Exists(candidate) ? Assembly.LoadFrom(candidate) : null;
             };
-
-            return ExtractArchive(garbroDir, outDir, archivePath);
         }
 
-        private static int ExtractArchive(string garbroDir, string outDir, string archivePath)
+        private static FormatCatalog InitializeCatalog(string garbroDir)
         {
             FormatCatalog catalog = FormatCatalog.Instance;
             string formatsDat = Path.Combine(garbroDir, "GameData", "Formats.dat");
@@ -82,7 +113,49 @@ namespace GarbroCli
                     e.InputResult = true;
                 }
             };
+            return catalog;
+        }
 
+        private static int RunBatch(string garbroDir, string manifestPath)
+        {
+            FormatCatalog catalog = InitializeCatalog(garbroDir);
+            string[] lines = File.ReadAllLines(manifestPath, Encoding.UTF8);
+            int totalExtracted = 0;
+
+            foreach (string rawLine in lines)
+            {
+                if (string.IsNullOrWhiteSpace(rawLine))
+                    continue;
+                int sep = rawLine.IndexOf('\t');
+                if (sep <= 0 || sep + 1 >= rawLine.Length)
+                    continue;
+
+                string archivePath = Path.GetFullPath(rawLine.Substring(0, sep).Trim());
+                string outDir = Path.GetFullPath(rawLine.Substring(sep + 1).Trim());
+                if (!File.Exists(archivePath))
+                {
+                    Console.Error.WriteLine("Archive not found: " + archivePath);
+                    continue;
+                }
+
+                try
+                {
+                    int n = ExtractArchive(catalog, outDir, archivePath);
+                    if (n > 0)
+                        totalExtracted += n;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("Batch entry failed for " + archivePath + ": " + ex.Message);
+                }
+            }
+
+            Console.WriteLine("Batch total extracted: " + totalExtracted + " script files");
+            return totalExtracted > 0 ? 0 : 1;
+        }
+
+        private static int ExtractArchive(FormatCatalog catalog, string outDir, string archivePath)
+        {
             ArcFile arc = null;
             try
             {
@@ -91,14 +164,14 @@ namespace GarbroCli
             catch (Exception ex)
             {
                 Console.Error.WriteLine("Failed to open archive " + archivePath + ": " + ex.Message);
-                return 1;
+                return 0;
             }
 
             if (arc == null)
             {
                 string detail = catalog.LastError != null ? catalog.LastError.Message : "unknown format or key required";
                 Console.Error.WriteLine("GARbro could not open archive " + archivePath + ": " + detail);
-                return 1;
+                return 0;
             }
 
             string outPrefix = outDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
@@ -107,7 +180,6 @@ namespace GarbroCli
 
             using (arc)
             {
-                Directory.CreateDirectory(outDir);
                 foreach (Entry entry in arc.Dir)
                 {
                     if (entry == null || string.IsNullOrWhiteSpace(entry.Name))
@@ -136,6 +208,7 @@ namespace GarbroCli
                         {
                             if (srcStream == null)
                                 continue;
+                            Directory.CreateDirectory(outDir);
                             string parent = Path.GetDirectoryName(dst);
                             if (!string.IsNullOrEmpty(parent))
                                 Directory.CreateDirectory(parent);
@@ -153,8 +226,9 @@ namespace GarbroCli
                 }
             }
 
-            Console.WriteLine("Extracted " + count + " script files to " + outDir);
-            return count > 0 ? 0 : 1;
+            if (count > 0)
+                Console.WriteLine("Extracted " + count + " script files to " + outDir);
+            return count;
         }
 
         private static string SanitizeRelativePath(string rawName)

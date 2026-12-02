@@ -471,7 +471,7 @@ fn pfs_overlay_sort_key(path: &Path) -> (String, String, usize, i64) {
     (parent, low, 0, -1)
 }
 
-fn unpack_pfs_archive(pfs_path: &Path, dest_dir: &Path) -> Result<usize> {
+fn read_pfs_archive_entries_in_memory(pfs_path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let mut volumes = vec![pfs_path.to_path_buf()];
     let base_name = pfs_path
         .file_name()
@@ -589,7 +589,7 @@ fn unpack_pfs_archive(pfs_path: &Path, dest_dir: &Path) -> Result<usize> {
         .map(|v| v.metadata().map_or(0, |m| m.len()))
         .collect();
     let mut vol_handles: Vec<Option<File>> = (0..volumes.len()).map(|_| None).collect();
-    let mut extracted = 0usize;
+    let mut out = Vec::new();
 
     for (rel_name, offset, size) in entries {
         let low = rel_name.to_ascii_lowercase();
@@ -637,18 +637,26 @@ fn unpack_pfs_archive(pfs_path: &Path, dest_dir: &Path) -> Result<usize> {
         }
 
         xor_bytes_cyclic(&mut payload, &xor_key);
+        out.push((safe_parts.join("/"), payload));
+    }
+
+    Ok(out)
+}
+
+fn unpack_pfs_archive(pfs_path: &Path, dest_dir: &Path) -> Result<usize> {
+    let entries = read_pfs_archive_entries_in_memory(pfs_path)?;
+    let count = entries.len();
+    for (rel_path, payload) in entries {
         let mut out_path = dest_dir.to_path_buf();
-        for p in safe_parts {
+        for p in rel_path.split('/') {
             out_path.push(p);
         }
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&out_path, &payload)?;
-        extracted += 1;
     }
-
-    Ok(extracted)
+    Ok(count)
 }
 
 fn extract_speaker_name(name_obj: Option<&LuaVal>) -> Option<String> {
@@ -947,16 +955,20 @@ fn extract_ast_table(
     }
 }
 
-fn parse_single_ast(ast_path: &Path, rel: String) -> std::result::Result<(Vec<ScriptUnit>, Vec<SkippedUnit>), String> {
-    let extra = is_extra_script(&rel);
-    let content = read_text_file(ast_path).map_err(|e| format!("Failed parsing {rel}: {e}"))?;
-    let root = LuaParser::new(&content).parse_root();
+fn parse_ast_content(content: &str, rel: &str) -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
+    let extra = is_extra_script(rel);
+    let root = LuaParser::new(content).parse_root();
     let mut units = Vec::new();
     let mut skipped = Vec::new();
     if let Some((_, LuaVal::Table(ast_tbl))) = root.iter().find(|(k, _)| k == "ast") {
-        extract_ast_table(ast_tbl, &rel, extra, &mut units, &mut skipped);
+        extract_ast_table(ast_tbl, rel, extra, &mut units, &mut skipped);
     }
-    Ok((units, skipped))
+    (units, skipped)
+}
+
+fn parse_single_ast(ast_path: &Path, rel: String) -> std::result::Result<(Vec<ScriptUnit>, Vec<SkippedUnit>), String> {
+    let content = read_text_file(ast_path).map_err(|e| format!("Failed parsing {rel}: {e}"))?;
+    Ok(parse_ast_content(&content, &rel))
 }
 
 pub struct ArtemisPlugin;
@@ -1105,5 +1117,79 @@ impl EnginePlugin for ArtemisPlugin {
             skipped,
             warnings,
         })
+    }
+
+    fn parse_game_in_memory(&self, game_dir: &Path) -> Option<Result<ParseResult>> {
+        let ctx = ScanContext::new(game_dir);
+        let mut archives: Vec<PathBuf> = ctx
+            .rel_files
+            .iter()
+            .filter(|rel| PFS_EXT_RE.is_match(rel))
+            .map(|rel| ctx.root.join(rel))
+            .collect();
+        archives.sort_by_cached_key(|p| pfs_overlay_sort_key(p));
+
+        let mut extracted_total = 0usize;
+        let mut entries_map: std::collections::HashMap<String, (String, Vec<u8>)> =
+            std::collections::HashMap::new();
+
+        for arc in archives {
+            let magic = ctx.peek_magic(&arc, 4);
+            if magic.len() >= 3 && (&magic[..3] == b"pf6" || &magic[..3] == b"pf8") {
+                let Ok(items) = read_pfs_archive_entries_in_memory(&arc) else {
+                    return None;
+                };
+                for (rel, payload) in items {
+                    extracted_total += 1;
+                    entries_map.insert(rel.to_ascii_lowercase(), (rel, payload));
+                }
+            }
+        }
+
+        if extracted_total == 0 {
+            if !ctx.find_by_ext(".ast").is_empty() {
+                return Some(self.parse(game_dir));
+            }
+            return None;
+        }
+
+        let mut ast_jobs: Vec<(String, Vec<u8>)> = entries_map
+            .into_values()
+            .filter(|(rel, _)| rel.to_ascii_lowercase().ends_with(".ast"))
+            .collect();
+        ast_jobs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if ast_jobs.is_empty() {
+            return Some(Ok(ParseResult {
+                warnings: vec![format!("No .ast files found in {}", game_dir.display())],
+                ..Default::default()
+            }));
+        }
+
+        let total_weight: usize = ast_jobs.iter().map(|(_, b)| b.len()).sum();
+        let batch: Vec<_> = if ast_jobs.len() >= 8 && total_weight >= 512 * 1024 {
+            ast_jobs
+                .par_iter()
+                .map(|(rel, bytes)| parse_ast_content(&decode_bytes(bytes), rel))
+                .collect()
+        } else {
+            ast_jobs
+                .iter()
+                .map(|(rel, bytes)| parse_ast_content(&decode_bytes(bytes), rel))
+                .collect()
+        };
+
+        let mut units = Vec::new();
+        let mut skipped = Vec::new();
+        for (u, s) in batch {
+            units.extend(u);
+            skipped.extend(s);
+        }
+
+        Some(Ok(ParseResult {
+            units,
+            skipped,
+            warnings: Vec::new(),
+        }))
     }
 }

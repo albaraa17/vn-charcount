@@ -1,4 +1,5 @@
 use flate2::read::ZlibDecoder;
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashMap;
 use std::io::Read;
@@ -610,12 +611,34 @@ impl EnginePlugin for YurisPlugin {
         }
 
         let ystl_map = load_ystl_map(script_dir);
+        let jobs: Vec<(PathBuf, String)> = ybns
+            .into_iter()
+            .map(|p| {
+                let rel = rel_posix(script_dir, &p);
+                (p, rel)
+            })
+            .collect();
+
+        let parse_one = |(ybn, rel): &(PathBuf, String)| -> Result<(Vec<ScriptUnit>, Vec<SkippedUnit>)> {
+            let bytes = std::fs::read(ybn)?;
+            let mut u = Vec::new();
+            let mut s = Vec::new();
+            parse_ystb_bytes(&bytes, rel, &mut u, &mut s, &ystl_map);
+            Ok((u, s))
+        };
+
+        let results: Vec<Result<_>> = if jobs.len() >= 4 {
+            jobs.par_iter().map(parse_one).collect()
+        } else {
+            jobs.iter().map(parse_one).collect()
+        };
+
         let mut units = Vec::new();
         let mut skipped = Vec::new();
-        for ybn in ybns {
-            let rel = rel_posix(script_dir, &ybn);
-            let bytes = std::fs::read(&ybn)?;
-            parse_ystb_bytes(&bytes, &rel, &mut units, &mut skipped, &ystl_map);
+        for res in results {
+            let (u, s) = res?;
+            units.extend(u);
+            skipped.extend(s);
         }
         Ok(ParseResult {
             units,

@@ -14,6 +14,8 @@ pub mod nscripter;
 pub mod qlie;
 pub mod renpy;
 pub mod siglus;
+pub(crate) mod siglus_native;
+pub(crate) mod siglus_tables;
 pub mod softpal;
 pub mod tyrano;
 pub mod typemoon;
@@ -42,6 +44,13 @@ pub trait EnginePlugin: Send + Sync {
 
     fn extract(&self, game_dir: &Path, work_dir: &Path) -> Result<PathBuf>;
     fn parse(&self, script_dir: &Path) -> Result<ParseResult>;
+
+    /// Fast path: read archives and parse scripts directly in memory without
+    /// writing temporary files to disk. Returns `None` to fall back to the
+    /// standard `extract()` -> `parse()` pipeline.
+    fn parse_game_in_memory(&self, _game_dir: &Path) -> Option<Result<ParseResult>> {
+        None
+    }
 }
 
 static ARTEMIS: artemis::ArtemisPlugin = artemis::ArtemisPlugin;

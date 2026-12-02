@@ -717,21 +717,13 @@ fn sanitize_filename(name: &str) -> String {
         .collect()
 }
 
-fn parse_nani(
-    path: &Path,
+fn parse_nani_content(
+    content: &str,
     rel: &str,
     units: &mut Vec<ScriptUnit>,
     skipped: &mut Vec<SkippedUnit>,
-    warnings: &mut Vec<String>,
 ) {
     let extra = is_extra_script(rel);
-    let content = match read_text_file(path) {
-        Ok(c) => c,
-        Err(e) => {
-            warnings.push(format!("Failed reading {rel}: {e}"));
-            return;
-        }
-    };
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -788,31 +780,28 @@ fn parse_nani(
     }
 }
 
-fn parse_utage_csv(
+fn parse_nani(
     path: &Path,
     rel: &str,
     units: &mut Vec<ScriptUnit>,
     skipped: &mut Vec<SkippedUnit>,
     warnings: &mut Vec<String>,
 ) {
+    match read_text_file(path) {
+        Ok(c) => parse_nani_content(&c, rel, units, skipped),
+        Err(e) => warnings.push(format!("Failed reading {rel}: {e}")),
+    }
+}
+
+fn parse_utage_csv_content(
+    content: &str,
+    delimiter: u8,
+    rel: &str,
+    units: &mut Vec<ScriptUnit>,
+    skipped: &mut Vec<SkippedUnit>,
+    warnings: &mut Vec<String>,
+) {
     let extra = is_extra_script(rel);
-    let delimiter = if path
-        .extension()
-        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("tsv"))
-    {
-        b'\t'
-    } else {
-        b','
-    };
-
-    let content = match read_text_file(path) {
-        Ok(c) => c,
-        Err(e) => {
-            warnings.push(format!("Failed reading Utage sheet {rel}: {e}"));
-            return;
-        }
-    };
-
     let mut rdr = ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
@@ -907,16 +896,36 @@ fn parse_utage_csv(
     }
 }
 
-fn parse_json_fallback(
+fn parse_utage_csv(
     path: &Path,
+    rel: &str,
+    units: &mut Vec<ScriptUnit>,
+    skipped: &mut Vec<SkippedUnit>,
+    warnings: &mut Vec<String>,
+) {
+    let delimiter = if path
+        .extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("tsv"))
+    {
+        b'\t'
+    } else {
+        b','
+    };
+
+    match read_text_file(path) {
+        Ok(c) => parse_utage_csv_content(&c, delimiter, rel, units, skipped, warnings),
+        Err(e) => warnings.push(format!("Failed reading Utage sheet {rel}: {e}")),
+    }
+}
+
+fn parse_json_fallback_content(
+    content: &str,
     rel: &str,
     units: &mut Vec<ScriptUnit>,
     warnings: &mut Vec<String>,
 ) {
     let extra = is_extra_script(rel);
-    let data: Value = match read_text_file(path).and_then(|s| {
-        serde_json::from_str(&s).map_err(|e| VnccError::InvalidArgument(e.to_string()))
-    }) {
+    let data: Value = match serde_json::from_str(content) {
         Ok(v) => v,
         Err(e) => {
             warnings.push(format!("Failed reading JSON {rel}: {e}"));
@@ -968,21 +977,20 @@ fn parse_json_fallback(
     walk(&data, rel, extra, units);
 }
 
-fn parse_txt_fallback(
+fn parse_json_fallback(
     path: &Path,
     rel: &str,
     units: &mut Vec<ScriptUnit>,
     warnings: &mut Vec<String>,
 ) {
-    let extra = is_extra_script(rel);
-    let content = match read_text_file(path) {
-        Ok(c) => c,
-        Err(e) => {
-            warnings.push(format!("Failed reading {rel}: {e}"));
-            return;
-        }
-    };
+    match read_text_file(path) {
+        Ok(s) => parse_json_fallback_content(&s, rel, units, warnings),
+        Err(e) => warnings.push(format!("Failed reading JSON {rel}: {e}")),
+    }
+}
 
+fn parse_txt_fallback_content(content: &str, rel: &str, units: &mut Vec<ScriptUnit>) {
+    let extra = is_extra_script(rel);
     let mut current_speaker: Option<String> = None;
     for raw_line in content.lines() {
         let s = raw_line.trim();
@@ -1034,6 +1042,18 @@ fn parse_txt_fallback(
                     .with_extra(extra),
             );
         }
+    }
+}
+
+fn parse_txt_fallback(
+    path: &Path,
+    rel: &str,
+    units: &mut Vec<ScriptUnit>,
+    warnings: &mut Vec<String>,
+) {
+    match read_text_file(path) {
+        Ok(c) => parse_txt_fallback_content(&c, rel, units),
+        Err(e) => warnings.push(format!("Failed reading {rel}: {e}")),
     }
 }
 
@@ -1243,5 +1263,163 @@ impl EnginePlugin for UnityPlugin {
             skipped,
             warnings,
         })
+    }
+
+    fn parse_game_in_memory(&self, game_dir: &Path) -> Option<Result<ParseResult>> {
+        use rayon::prelude::*;
+
+        let ctx = ScanContext::new(game_dir);
+        let mut seen_targets = HashSet::new();
+        let mut targets = Vec::new();
+        for rel in &ctx.rel_files {
+            let low = rel.to_ascii_lowercase();
+            let fname = Path::new(&low)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let matches_ext = low.ends_with(".assets")
+                || low.ends_with(".bundle")
+                || low.ends_with(".unity3d")
+                || low.ends_with(".resource");
+            let matches_name = fname.starts_with("globalgamemanagers")
+                || fname.starts_with("level")
+                || fname.starts_with("sharedassets");
+            if (matches_ext || matches_name) && !low.ends_with(".ress") && !low.ends_with(".resource")
+            {
+                let full = ctx.root.join(rel);
+                if seen_targets.insert(full.clone()) {
+                    targets.push(full);
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            return None;
+        }
+
+        let per_target: Vec<Vec<_>> = if targets.len() >= 4 {
+            targets
+                .par_iter()
+                .map(|p| load_unity_text_assets_from_file(p))
+                .collect()
+        } else {
+            targets
+                .iter()
+                .map(|p| load_unity_text_assets_from_file(p))
+                .collect()
+        };
+
+        let mut extracted = 0usize;
+        let mut by_name: HashMap<String, (usize, String)> = HashMap::new();
+        for assets in per_target {
+            for asset in assets {
+                let full_text = decode_bytes(&asset.script);
+                let mut name = asset.name;
+                let low_name = name.to_ascii_lowercase();
+                let is_known_ext = low_name.ends_with(".nani")
+                    || low_name.ends_with(".csv")
+                    || low_name.ends_with(".tsv")
+                    || low_name.ends_with(".json");
+                let kana_count = full_text.chars().filter(|&c| is_kana(c)).count();
+                if !is_known_ext && kana_count == 0 {
+                    continue;
+                }
+                if Path::new(&name).extension().is_none() {
+                    name.push_str(".txt");
+                }
+                let safe_name = sanitize_filename(&name);
+                if let Some((prev_score, _)) = by_name.get(&safe_name) {
+                    if kana_count <= *prev_score {
+                        continue;
+                    }
+                } else {
+                    extracted += 1;
+                }
+                by_name.insert(safe_name, (kana_count, full_text));
+            }
+        }
+
+        if extracted == 0 {
+            return None;
+        }
+
+        let mut entries: Vec<(String, String)> = by_name
+            .into_iter()
+            .map(|(name, (_, text))| (name, text))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut nani_entries = Vec::new();
+        let mut utage_entries = Vec::new();
+        let mut json_entries = Vec::new();
+        let mut txt_entries = Vec::new();
+
+        for (rel, content) in entries {
+            let low = rel.to_ascii_lowercase();
+            if low.ends_with(".nani") {
+                nani_entries.push((rel, content));
+            } else if low.ends_with(".csv") || low.ends_with(".tsv") {
+                let sample: String = content.chars().take(2048).collect();
+                let first_lines: String = sample
+                    .lines()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_ascii_lowercase();
+                if first_lines.contains("command")
+                    && (first_lines.contains("text")
+                        || first_lines.contains("japanese")
+                        || first_lines.contains("arg1"))
+                {
+                    utage_entries.push((rel, content));
+                }
+            } else if low.ends_with(".json") {
+                json_entries.push((rel, content));
+            } else if low.ends_with(".txt") {
+                txt_entries.push((rel, content));
+            }
+        }
+
+        let mut units = Vec::new();
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+
+        for (rel, content) in &nani_entries {
+            parse_nani_content(content, rel, &mut units, &mut skipped);
+        }
+        for (rel, content) in &utage_entries {
+            let delim = if rel.to_ascii_lowercase().ends_with(".tsv") {
+                b'\t'
+            } else {
+                b','
+            };
+            parse_utage_csv_content(content, delim, rel, &mut units, &mut skipped, &mut warnings);
+        }
+
+        if nani_entries.is_empty() && utage_entries.is_empty() {
+            for (rel, content) in &json_entries {
+                parse_json_fallback_content(content, rel, &mut units, &mut warnings);
+            }
+            for (rel, content) in &txt_entries {
+                parse_txt_fallback_content(content, rel, &mut units);
+            }
+        }
+
+        if nani_entries.is_empty()
+            && utage_entries.is_empty()
+            && json_entries.is_empty()
+            && txt_entries.is_empty()
+        {
+            warnings.push(format!(
+                "No supported Unity scenario files found in {}",
+                game_dir.display()
+            ));
+        }
+
+        Some(Ok(ParseResult {
+            units,
+            skipped,
+            warnings,
+        }))
     }
 }

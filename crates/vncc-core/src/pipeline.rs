@@ -129,47 +129,90 @@ pub fn parse_path(
             return Err(VnccError::Cancelled);
         }
 
-        options.emit_progress(
-            ProgressStage::Extracting,
-            format!("Extracting {} scripts", plugin.display_name()),
-            None,
-            None,
-        );
+        let allow_in_memory = options.keep_extracted.is_none()
+            && !matches!(options.unpacker, UnpackerMode::Garbro | UnpackerMode::ArcUnpacker);
 
-        if let Some(ref keep_dir) = options.keep_extracted {
-            let work_dir = normalize_path(keep_dir);
-            std::fs::create_dir_all(&work_dir)?;
-            let script_dir =
-                extract_scripts(plugin, &target, &work_dir, options.unpacker, &mut detect_warnings)?;
-            if options.is_cancelled() {
-                return Err(VnccError::Cancelled);
-            }
+        if allow_in_memory {
             options.emit_progress(
                 ProgressStage::Parsing,
                 format!("Parsing {} scripts", plugin.display_name()),
                 None,
                 None,
             );
-            parse_result = plugin.parse(&script_dir)?;
+            if let Some(Ok(mem_res)) = plugin.parse_game_in_memory(&target) {
+                parse_result = mem_res;
+            } else {
+                if options.is_cancelled() {
+                    return Err(VnccError::Cancelled);
+                }
+                options.emit_progress(
+                    ProgressStage::Extracting,
+                    format!("Extracting {} scripts", plugin.display_name()),
+                    None,
+                    None,
+                );
+                let tmp_dir = tempfile::Builder::new().prefix("vncc_").tempdir()?;
+                let script_dir = extract_scripts(
+                    plugin,
+                    &target,
+                    tmp_dir.path(),
+                    options.unpacker,
+                    &mut detect_warnings,
+                )?;
+                if options.is_cancelled() {
+                    return Err(VnccError::Cancelled);
+                }
+                options.emit_progress(
+                    ProgressStage::Parsing,
+                    format!("Parsing {} scripts", plugin.display_name()),
+                    None,
+                    None,
+                );
+                parse_result = plugin.parse(&script_dir)?;
+            }
         } else {
-            let tmp_dir = tempfile::Builder::new().prefix("vncc_").tempdir()?;
-            let script_dir = extract_scripts(
-                plugin,
-                &target,
-                tmp_dir.path(),
-                options.unpacker,
-                &mut detect_warnings,
-            )?;
-            if options.is_cancelled() {
-                return Err(VnccError::Cancelled);
-            }
             options.emit_progress(
-                ProgressStage::Parsing,
-                format!("Parsing {} scripts", plugin.display_name()),
+                ProgressStage::Extracting,
+                format!("Extracting {} scripts", plugin.display_name()),
                 None,
                 None,
             );
-            parse_result = plugin.parse(&script_dir)?;
+
+            if let Some(ref keep_dir) = options.keep_extracted {
+                let work_dir = normalize_path(keep_dir);
+                std::fs::create_dir_all(&work_dir)?;
+                let script_dir =
+                    extract_scripts(plugin, &target, &work_dir, options.unpacker, &mut detect_warnings)?;
+                if options.is_cancelled() {
+                    return Err(VnccError::Cancelled);
+                }
+                options.emit_progress(
+                    ProgressStage::Parsing,
+                    format!("Parsing {} scripts", plugin.display_name()),
+                    None,
+                    None,
+                );
+                parse_result = plugin.parse(&script_dir)?;
+            } else {
+                let tmp_dir = tempfile::Builder::new().prefix("vncc_").tempdir()?;
+                let script_dir = extract_scripts(
+                    plugin,
+                    &target,
+                    tmp_dir.path(),
+                    options.unpacker,
+                    &mut detect_warnings,
+                )?;
+                if options.is_cancelled() {
+                    return Err(VnccError::Cancelled);
+                }
+                options.emit_progress(
+                    ProgressStage::Parsing,
+                    format!("Parsing {} scripts", plugin.display_name()),
+                    None,
+                    None,
+                );
+                parse_result = plugin.parse(&script_dir)?;
+            }
         }
     }
 

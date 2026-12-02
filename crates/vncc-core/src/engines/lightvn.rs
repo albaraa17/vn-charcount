@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -96,12 +97,11 @@ fn resolve_mcdat_source(game_dir: &Path, manifest_dir: &Path, phys_rel: &str) ->
     None
 }
 
-pub fn unpack_lightvn_mcdat(
+fn read_lightvn_mcdat_entries_in_memory(
     game_dir: &Path,
-    work_dir: &Path,
     key: &[u8],
     ctx: Option<&ScanContext>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<(String, Vec<u8>)>> {
     let owned_ctx;
     let scan = match ctx {
         Some(c) => c,
@@ -135,11 +135,8 @@ pub fn unpack_lightvn_mcdat(
             )
         })?;
 
-    std::fs::create_dir_all(work_dir)?;
-    let work_norm = normalize_path(work_dir);
-    let mut written = Vec::new();
     let manifest_dir = manifest_path.parent().unwrap_or(&scan.root);
-
+    let mut jobs: Vec<(String, PathBuf)> = Vec::new();
     for (virt_path, phys_val) in manifest_map {
         let Some(phys_rel) = phys_val.as_str() else {
             continue;
@@ -164,8 +161,48 @@ pub fn unpack_lightvn_mcdat(
         if rel_parts.is_empty() {
             continue;
         }
+        jobs.push((rel_parts.join("/"), src));
+    }
+
+    if jobs.is_empty() {
+        return Err(VnccError::Extraction(
+            "Light.vn 0.mcdat manifest yielded no readable script or CSV files; unpack externally and pass --from-extracted."
+                .to_string(),
+        ));
+    }
+
+    let read_one = |(rel, src): &(String, PathBuf)| -> Result<(String, Vec<u8>)> {
+        let raw = std::fs::read(src)?;
+        Ok((rel.clone(), decrypt_mcdat_bytes(&raw, false, key)))
+    };
+
+    let decoded: Vec<Result<(String, Vec<u8>)>> = if jobs.len() >= 4 {
+        jobs.par_iter().map(read_one).collect()
+    } else {
+        jobs.iter().map(read_one).collect()
+    };
+
+    let mut out = Vec::with_capacity(decoded.len());
+    for item in decoded {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+pub fn unpack_lightvn_mcdat(
+    game_dir: &Path,
+    work_dir: &Path,
+    key: &[u8],
+    ctx: Option<&ScanContext>,
+) -> Result<Vec<PathBuf>> {
+    let entries = read_lightvn_mcdat_entries_in_memory(game_dir, key, ctx)?;
+    std::fs::create_dir_all(work_dir)?;
+    let work_norm = normalize_path(work_dir);
+    let mut written = Vec::with_capacity(entries.len());
+
+    for (rel, dec) in entries {
         let mut dst = work_norm.clone();
-        for p in rel_parts {
+        for p in rel.split('/') {
             dst.push(p);
         }
         if !dst.starts_with(&work_norm) {
@@ -174,17 +211,10 @@ pub fn unpack_lightvn_mcdat(
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let dec = decrypt_mcdat_bytes(&std::fs::read(&src)?, false, key);
         std::fs::write(&dst, dec)?;
         written.push(dst);
     }
 
-    if written.is_empty() {
-        return Err(VnccError::Extraction(
-            "Light.vn 0.mcdat manifest yielded no readable script or CSV files; unpack externally and pass --from-extracted."
-                .to_string(),
-        ));
-    }
     Ok(written)
 }
 
@@ -241,47 +271,70 @@ fn emit_lightvn_text(text: &str, rel: &str, extra: bool, units: &mut Vec<ScriptU
     units.push(ScriptUnit::ja(rel, kind, text.to_string()).with_extra(extra));
 }
 
-fn parse_lightvn_csvs(csv_files: &[PathBuf], script_dir: &Path) -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
+pub(crate) fn parse_lightvn_csv_content(
+    content: &str,
+    rel: &str,
+) -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
     let mut units = Vec::new();
     let skipped = Vec::new();
+    let extra = is_extra_script(rel);
+    let mut rdr = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(content.as_bytes());
+    let mut recs = rdr.records();
 
-    for p in csv_files {
-        let rel = rel_posix(script_dir, p);
-        if is_ignored_lightvn_rel(&rel) {
-            continue;
-        }
-        let extra = is_extra_script(&rel);
-        let Ok(content) = read_text_file(p) else {
-            continue;
-        };
-        let mut rdr = csv::ReaderBuilder::new()
-            .has_headers(false)
-            .flexible(true)
-            .from_reader(content.as_bytes());
-        let mut recs = rdr.records();
-
-        let mut jp_col = None;
-        for rec in recs.by_ref().flatten() {
-            if rec.iter().any(|c| !c.trim().is_empty()) {
-                jp_col = find_jp_csv_column(&rec);
-                break;
-            }
-        }
-        let Some(col) = jp_col else {
-            continue;
-        };
-
-        for rec in recs.flatten() {
-            let Some(cell) = rec.get(col) else {
-                continue;
-            };
-            let cleaned = clean_lightvn_text(cell);
-            if !cleaned.is_empty() && has_japanese(&cleaned) {
-                emit_lightvn_text(&cleaned, &rel, extra, &mut units);
-            }
+    let mut jp_col = None;
+    for rec in recs.by_ref().flatten() {
+        if rec.iter().any(|c| !c.trim().is_empty()) {
+            jp_col = find_jp_csv_column(&rec);
+            break;
         }
     }
+    let Some(col) = jp_col else {
+        return (units, skipped);
+    };
 
+    for rec in recs.flatten() {
+        let Some(cell) = rec.get(col) else {
+            continue;
+        };
+        let cleaned = clean_lightvn_text(cell);
+        if !cleaned.is_empty() && has_japanese(&cleaned) {
+            emit_lightvn_text(&cleaned, rel, extra, &mut units);
+        }
+    }
+    (units, skipped)
+}
+
+fn parse_lightvn_csvs(csv_files: &[PathBuf], script_dir: &Path) -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
+    let jobs: Vec<(&PathBuf, String)> = csv_files
+        .iter()
+        .filter_map(|p| {
+            let rel = rel_posix(script_dir, p);
+            (!is_ignored_lightvn_rel(&rel)).then_some((p, rel))
+        })
+        .collect();
+
+    let parse_one = |(p, rel): &(&PathBuf, String)| -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
+        let Ok(content) = read_text_file(p) else {
+            return (Vec::new(), Vec::new());
+        };
+        parse_lightvn_csv_content(&content, rel)
+    };
+
+    let results: Vec<_> = if jobs.len() >= 4 {
+        jobs.par_iter().map(parse_one).collect()
+    } else {
+        jobs.iter().map(parse_one).collect()
+    };
+
+    let mut units = Vec::new();
+    let mut skipped = Vec::new();
+    for (u, s) in results {
+        units.extend(u);
+        skipped.extend(s);
+    }
     (units, skipped)
 }
 
@@ -412,58 +465,31 @@ impl EnginePlugin for LightVnPlugin {
             )));
         }
 
+        let jobs: Vec<(PathBuf, String)> = txt_files
+            .into_iter()
+            .filter_map(|p| {
+                let rel = rel_posix(script_dir, &p);
+                (!is_ignored_lightvn_rel(&rel)).then_some((p, rel))
+            })
+            .collect();
+
+        let parse_one = |(p, rel): &(PathBuf, String)| -> Result<(Vec<ScriptUnit>, Vec<SkippedUnit>)> {
+            let raw_text = read_text_file(p)?;
+            Ok(parse_lightvn_txt_content(&raw_text, rel))
+        };
+
+        let results: Vec<Result<_>> = if jobs.len() >= 4 {
+            jobs.par_iter().map(parse_one).collect()
+        } else {
+            jobs.iter().map(parse_one).collect()
+        };
+
         let mut units = Vec::new();
         let mut skipped = Vec::new();
-
-        for p in txt_files {
-            let rel = rel_posix(script_dir, &p);
-            if is_ignored_lightvn_rel(&rel) {
-                continue;
-            }
-            let extra = is_extra_script(&rel);
-            let raw_text = read_text_file(&p)?;
-            let content = LIGHTVN_BLOCK_COMMENT_RE.replace_all(&raw_text, "");
-
-            for raw_line in content.lines() {
-                let line = raw_line.trim();
-                if line.is_empty()
-                    || line.starts_with(';')
-                    || line.starts_with("//")
-                    || line.starts_with('#')
-                {
-                    continue;
-                }
-                let low_line = line.to_ascii_lowercase();
-                if LIGHTVN_CMD_PREFIXES.iter().any(|pfx| low_line.starts_with(pfx))
-                    || LIGHTVN_IDENT_CMD_RE.is_match(line)
-                {
-                    if (low_line.starts_with("~choice") || low_line.starts_with("~select"))
-                        && has_japanese(line)
-                    {
-                        for caps in QUOTED_OPT_RE.captures_iter(line) {
-                            let opt = &caps[1];
-                            if has_japanese(opt) {
-                                units.push(
-                                    ScriptUnit::ja(&rel, UnitKind::Choice, opt.to_string())
-                                        .with_extra(extra),
-                                );
-                            }
-                        }
-                    } else if has_japanese(line) {
-                        skipped.push(SkippedUnit {
-                            source_file: rel.clone(),
-                            text: line.to_string(),
-                            reason: "lightvn_cmd".to_string(),
-                        });
-                    }
-                    continue;
-                }
-
-                let cleaned = clean_lightvn_text(line);
-                if !cleaned.is_empty() && has_japanese(&cleaned) {
-                    emit_lightvn_text(&cleaned, &rel, extra, &mut units);
-                }
-            }
+        for res in results {
+            let (u, s) = res?;
+            units.extend(u);
+            skipped.extend(s);
         }
 
         Ok(ParseResult {
@@ -472,4 +498,160 @@ impl EnginePlugin for LightVnPlugin {
             warnings: Vec::new(),
         })
     }
+
+    fn parse_game_in_memory(&self, game_dir: &Path) -> Option<Result<ParseResult>> {
+        let ctx = ScanContext::new(game_dir);
+        let mut loose = ctx.glob_rel("data/scripts/*.txt");
+        if loose.is_empty() {
+            loose = ctx.glob_rel("data/scripts/**/*.txt");
+        }
+        if loose.is_empty() {
+            loose = ctx.glob_rel("data/scripts/*.csv");
+        }
+        if loose.is_empty() {
+            loose = ctx.glob_rel("data/scripts/**/*.csv");
+        }
+        let entries: Vec<(String, Vec<u8>)> = if !loose.is_empty() {
+            let mut out = Vec::with_capacity(loose.len());
+            for p in loose {
+                let rel = rel_posix(&ctx.root, &p);
+                let Ok(bytes) = std::fs::read(&p) else {
+                    return None;
+                };
+                out.push((rel, bytes));
+            }
+            out
+        } else if ctx.has_name("0.mcdat") {
+            match read_lightvn_mcdat_entries_in_memory(game_dir, DEFAULT_LIGHTVN_KEY, Some(&ctx)) {
+                Ok(items) => items,
+                Err(_) => return None,
+            }
+        } else {
+            return None;
+        };
+
+        let mut csv_jobs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut txt_jobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for (rel, bytes) in entries {
+            let low = rel.to_ascii_lowercase();
+            if is_ignored_lightvn_rel(&rel) {
+                continue;
+            }
+            if low.ends_with(".csv") {
+                csv_jobs.push((rel, bytes));
+            } else if low.ends_with(".txt") {
+                txt_jobs.push((rel, bytes));
+            }
+        }
+
+        if !csv_jobs.is_empty() {
+            csv_jobs.sort_by(|a, b| a.0.cmp(&b.0));
+            let parse_csv = |(rel, bytes): &(String, Vec<u8>)| -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
+                let content = crate::utils::encoding::decode_bytes(bytes);
+                parse_lightvn_csv_content(&content, rel)
+            };
+            let res_csv: Vec<_> = if csv_jobs.len() >= 4 {
+                csv_jobs.par_iter().map(parse_csv).collect()
+            } else {
+                csv_jobs.iter().map(parse_csv).collect()
+            };
+            let mut units = Vec::new();
+            let mut skipped = Vec::new();
+            for (u, s) in res_csv {
+                units.extend(u);
+                skipped.extend(s);
+            }
+            if !units.is_empty() {
+                return Some(Ok(ParseResult {
+                    units,
+                    skipped,
+                    warnings: Vec::new(),
+                }));
+            }
+        }
+
+        if txt_jobs.is_empty() {
+            return Some(Ok(ParseResult::with_warning(format!(
+                "No Light.vn scripts found in {}",
+                game_dir.display()
+            ))));
+        }
+
+        txt_jobs.sort_by(|a, b| a.0.cmp(&b.0));
+        let parse_txt = |(rel, bytes): &(String, Vec<u8>)| -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
+            let raw_text = crate::utils::encoding::decode_bytes(bytes);
+            parse_lightvn_txt_content(&raw_text, rel)
+        };
+        let res_txt: Vec<_> = if txt_jobs.len() >= 4 {
+            txt_jobs.par_iter().map(parse_txt).collect()
+        } else {
+            txt_jobs.iter().map(parse_txt).collect()
+        };
+
+        let mut units = Vec::new();
+        let mut skipped = Vec::new();
+        for (u, s) in res_txt {
+            units.extend(u);
+            skipped.extend(s);
+        }
+
+        Some(Ok(ParseResult {
+            units,
+            skipped,
+            warnings: Vec::new(),
+        }))
+    }
+}
+
+pub(crate) fn parse_lightvn_txt_content(
+    raw_text: &str,
+    rel: &str,
+) -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
+    let extra = is_extra_script(rel);
+    let content = LIGHTVN_BLOCK_COMMENT_RE.replace_all(raw_text, "");
+    let mut units = Vec::new();
+    let mut skipped = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with(';')
+            || line.starts_with("//")
+            || line.starts_with('#')
+        {
+            continue;
+        }
+        let low_line = line.to_ascii_lowercase();
+        if LIGHTVN_CMD_PREFIXES.iter().any(|pfx| low_line.starts_with(pfx))
+            || LIGHTVN_IDENT_CMD_RE.is_match(line)
+        {
+            if (low_line.starts_with("~choice") || low_line.starts_with("~select"))
+                && has_japanese(line)
+            {
+                for caps in QUOTED_OPT_RE.captures_iter(line) {
+                    let opt = &caps[1];
+                    if has_japanese(opt) {
+                        units.push(
+                            ScriptUnit::ja(rel, UnitKind::Choice, opt.to_string())
+                                .with_extra(extra),
+                        );
+                    }
+                }
+            } else if has_japanese(line) {
+                skipped.push(SkippedUnit {
+                    source_file: rel.to_string(),
+                    text: line.to_string(),
+                    reason: "lightvn_cmd".to_string(),
+                });
+            }
+            continue;
+        }
+
+        let cleaned = clean_lightvn_text(line);
+        if !cleaned.is_empty() && has_japanese(&cleaned) {
+            emit_lightvn_text(&cleaned, rel, extra, &mut units);
+        }
+    }
+
+    (units, skipped)
 }

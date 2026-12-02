@@ -905,4 +905,174 @@ impl EnginePlugin for KirikiriPsbPlugin {
             warnings,
         })
     }
+
+    fn parse_game_in_memory(&self, game_dir: &Path) -> Option<Result<ParseResult>> {
+        let ctx = ScanContext::new(game_dir);
+        let scn_jsons = collect_sorted_files(&ctx.root, |p| {
+            let low = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            (low.ends_with(".scn.json") || low.ends_with(".psb.json")) && !low.ends_with(".resx.json")
+        });
+        if !scn_jsons.is_empty() {
+            let mut units = Vec::new();
+            let mut skipped = Vec::new();
+            let mut warnings = Vec::new();
+            let mut parsed_any = false;
+            for jf in &scn_jsons {
+                let rel = rel_posix(&ctx.root, jf);
+                let extra = is_extra_script(&rel);
+                match std::fs::read_to_string(jf)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| e.to_string()))
+                {
+                    Ok(val @ serde_json::Value::Object(_)) => {
+                        parsed_any = true;
+                        let psb = PsbVal::from_json(val);
+                        parse_psb_dict(&psb, &rel, extra, &mut units, &mut skipped);
+                    }
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("Failed reading {rel}: {e}")),
+                }
+            }
+            if !parsed_any && !warnings.is_empty() {
+                return Some(Err(VnccError::Extraction(warnings[0].clone())));
+            }
+            return Some(Ok(ParseResult {
+                units,
+                skipped,
+                warnings,
+            }));
+        }
+
+        let xp3s = sort_xp3_archives(ctx.find_by_ext(".xp3"));
+        let mut extracted_count = 0usize;
+        let mut encrypted_count = 0usize;
+        let mut by_basename: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+
+        for xp3 in xp3s {
+            let Ok((items, enc)) = crate::engines::kirikiri_common::extract_xp3_entries_in_memory(
+                &xp3,
+                &[".scn", ".scn.json", ".psb.json"],
+            ) else {
+                return None;
+            };
+            encrypted_count += enc;
+            for (rel, payload) in items {
+                let base_key = Path::new(&rel)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                by_basename.insert(base_key, (rel, payload));
+                extracted_count += 1;
+            }
+        }
+
+        for scn in ctx.find_by_ext(".scn") {
+            let Ok(payload) = std::fs::read(&scn) else {
+                return None;
+            };
+            let base_key = scn
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            let rel = rel_posix(&ctx.root, &scn);
+            by_basename.insert(base_key, (rel, payload));
+            extracted_count += 1;
+        }
+
+        if extracted_count == 0 {
+            let _ = encrypted_count;
+            return None;
+        }
+
+        let mut all_entries: Vec<(String, Vec<u8>)> = by_basename.into_values().collect();
+        all_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut json_entries = Vec::new();
+        let mut scn_entries = Vec::new();
+        let mut json_stems: HashSet<String> = HashSet::new();
+        for (rel, bytes) in all_entries {
+            let low = Path::new(&rel)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if (low.ends_with(".scn.json") || low.ends_with(".psb.json")) && !low.ends_with(".resx.json") {
+                let stem_key = if low.ends_with(".scn.json") {
+                    rel[..rel.len() - 5].to_ascii_lowercase()
+                } else {
+                    format!("{}.scn", &rel[..rel.len() - 9].to_ascii_lowercase())
+                };
+                json_stems.insert(stem_key);
+                json_entries.push((rel, bytes));
+            } else if low.ends_with(".scn") {
+                scn_entries.push((rel, bytes));
+            }
+        }
+        scn_entries.retain(|(rel, _)| !json_stems.contains(&rel.to_ascii_lowercase()));
+
+        let mut units = Vec::new();
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+        let mut parsed_any = false;
+
+        for (rel, bytes) in json_entries {
+            let extra = is_extra_script(&rel);
+            let raw = String::from_utf8_lossy(&bytes);
+            match serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{FEFF}')) {
+                Ok(val @ serde_json::Value::Object(_)) => {
+                    parsed_any = true;
+                    let psb = PsbVal::from_json(val);
+                    parse_psb_dict(&psb, &rel, extra, &mut units, &mut skipped);
+                }
+                Ok(_) => {}
+                Err(e) => warnings.push(format!("Failed reading {rel}: {e}")),
+            }
+        }
+
+        if !scn_entries.is_empty() {
+            let total_weight: usize = scn_entries.iter().map(|(_, b)| b.len()).sum();
+            let parse_one = |(rel, bytes): &(String, Vec<u8>)| -> std::result::Result<(Vec<ScriptUnit>, Vec<SkippedUnit>), String> {
+                let extra = is_extra_script(rel);
+                let data = parse_psb_bytes(bytes, true).map_err(|e| e.to_string())?;
+                let mut u = Vec::new();
+                let mut s = Vec::new();
+                parse_psb_dict(&data, rel, extra, &mut u, &mut s);
+                Ok((u, s))
+            };
+            let batch_res: Vec<_> = if scn_entries.len() >= 8 && total_weight >= 512 * 1024 {
+                scn_entries.par_iter().map(parse_one).collect()
+            } else {
+                scn_entries.iter().map(parse_one).collect()
+            };
+
+            let has_psb_tool = find_tool("PsbDecompile").is_some();
+            for ((rel, _), res) in scn_entries.into_iter().zip(batch_res) {
+                match res {
+                    Ok((u, s)) => {
+                        parsed_any = true;
+                        units.extend(u);
+                        skipped.extend(s);
+                    }
+                    Err(err) => {
+                        if has_psb_tool {
+                            return None;
+                        }
+                        warnings.push(format!("{rel}: {err}"));
+                    }
+                }
+            }
+        }
+
+        if !parsed_any && !warnings.is_empty() {
+            return None;
+        }
+
+        Some(Ok(ParseResult {
+            units,
+            skipped,
+            warnings,
+        }))
+    }
 }

@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use regex::Regex;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -153,13 +154,19 @@ impl EnginePlugin for QliePlugin {
             });
         }
 
-        let mut units = Vec::new();
-        let mut skipped = Vec::new();
+        let jobs: Vec<(PathBuf, String)> = s_files
+            .into_iter()
+            .map(|p| {
+                let rel = rel_posix(script_dir, &p);
+                (p, rel)
+            })
+            .collect();
 
-        for p in s_files {
-            let rel = rel_posix(script_dir, &p);
-            let extra = is_extra_script(&rel);
-            let content = read_text_file(&p)?;
+        let parse_one = |(p, rel): &(PathBuf, String)| -> Result<(Vec<ScriptUnit>, Vec<SkippedUnit>)> {
+            let extra = is_extra_script(rel);
+            let content = read_text_file(p)?;
+            let mut units = Vec::new();
+            let mut skipped = Vec::new();
             let mut current_speaker: Option<String> = None;
 
             for raw_line in content.lines() {
@@ -275,6 +282,21 @@ impl EnginePlugin for QliePlugin {
                     }
                 }
             }
+            Ok((units, skipped))
+        };
+
+        let results: Vec<Result<_>> = if jobs.len() >= 4 {
+            jobs.par_iter().map(parse_one).collect()
+        } else {
+            jobs.iter().map(parse_one).collect()
+        };
+
+        let mut units = Vec::new();
+        let mut skipped = Vec::new();
+        for res in results {
+            let (u, s) = res?;
+            units.extend(u);
+            skipped.extend(s);
         }
 
         Ok(ParseResult {

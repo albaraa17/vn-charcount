@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use regex::Regex;
 use std::fs::File;
 use std::io::Read;
@@ -384,11 +385,30 @@ impl EnginePlugin for WillPlusPlugin {
             });
         }
 
+        let jobs: Vec<(PathBuf, String)> = ws2s
+            .into_iter()
+            .map(|p| {
+                let rel = rel_posix(script_dir, &p);
+                (p, rel)
+            })
+            .collect();
+
+        let parse_one = |(p, rel): &(PathBuf, String)| -> Result<Vec<ScriptUnit>> {
+            let bytes = std::fs::read(p)?;
+            let mut u = Vec::new();
+            parse_ws2_bytes(&bytes, rel, &mut u);
+            Ok(u)
+        };
+
+        let results: Vec<Result<Vec<ScriptUnit>>> = if jobs.len() >= 4 {
+            jobs.par_iter().map(parse_one).collect()
+        } else {
+            jobs.iter().map(parse_one).collect()
+        };
+
         let mut units = Vec::new();
-        for p in ws2s {
-            let rel = rel_posix(script_dir, &p);
-            let bytes = std::fs::read(&p)?;
-            parse_ws2_bytes(&bytes, &rel, &mut units);
+        for res in results {
+            units.extend(res?);
         }
         Ok(ParseResult {
             units,

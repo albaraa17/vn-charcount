@@ -1,4 +1,5 @@
 use flate2::read::ZlibDecoder;
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs::File;
@@ -291,84 +292,138 @@ fn looks_like_valid_script(name: &str, payload: &[u8]) -> bool {
     true
 }
 
+enum DecodedXp3Entry {
+    Ok {
+        rel_path: String,
+        payload: Vec<u8>,
+    },
+    Encrypted,
+}
+
+fn decompress_xp3_matching_entries(
+    xp3_path: &Path,
+    extensions: &[&str],
+) -> Result<(Vec<(String, Vec<u8>)>, usize)> {
+    let entries = read_xp3_entries(xp3_path, true)?;
+    let xp3_name = xp3_path.file_name().unwrap_or_default().to_string_lossy();
+
+    let matching: Vec<(String, u32, Vec<Xp3Segment>)> = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let low = entry.name.to_ascii_lowercase();
+            if !extensions.iter().any(|ext| low.ends_with(ext)) {
+                return None;
+            }
+            let base_name_len = Path::new(&entry.name)
+                .file_name()
+                .map_or(0, |n| n.to_string_lossy().chars().count());
+            if entry.name.contains("$$$") || base_name_len > 180 {
+                return None;
+            }
+            let safe_parts: Vec<&str> = entry
+                .name
+                .split('/')
+                .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+                .collect();
+            if safe_parts.is_empty() {
+                return None;
+            }
+            Some((safe_parts.join("/"), entry.flags, entry.segments))
+        })
+        .collect();
+
+    if matching.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let mut fh = File::open(xp3_path)?;
+    let mut raw_jobs: Vec<(String, u32, Vec<(bool, Vec<u8>)>)> = Vec::with_capacity(matching.len());
+    for (rel_path, flags, segments) in matching {
+        let mut seg_bufs = Vec::with_capacity(segments.len());
+        for seg in segments {
+            fh.seek(SeekFrom::Start(seg.start)).map_err(|e| {
+                VnccError::Extraction(format!("Failed reading {rel_path} in {xp3_name}: {e}."))
+            })?;
+            let mut raw = vec![0u8; seg.arch_size as usize];
+            fh.read_exact(&mut raw).map_err(|e| {
+                VnccError::Extraction(format!("Failed reading {rel_path} in {xp3_name}: {e}."))
+            })?;
+            seg_bufs.push((seg.compressed, raw));
+        }
+        raw_jobs.push((rel_path, flags, seg_bufs));
+    }
+    drop(fh);
+
+    let decode_one = |(rel_path, flags, segs): &(String, u32, Vec<(bool, Vec<u8>)>)| -> Result<DecodedXp3Entry> {
+        let mut payload = Vec::new();
+        for (compressed, raw) in segs {
+            if *compressed {
+                match zlib_decompress(raw) {
+                    Ok(dec) => payload.extend_from_slice(&dec),
+                    Err(exc) => {
+                        if (*flags & 0x8000_0000) != 0 {
+                            return Ok(DecodedXp3Entry::Encrypted);
+                        }
+                        return Err(VnccError::Extraction(format!(
+                            "Failed decompressing {rel_path} in {xp3_name}: {exc}. This XP3 may use cxdec/custom encryption—unpack with GARbro or KrkrExtract and use --from-extracted."
+                        )));
+                    }
+                }
+            } else {
+                payload.extend_from_slice(raw);
+            }
+        }
+        if !looks_like_valid_script(rel_path, &payload) {
+            return Ok(DecodedXp3Entry::Encrypted);
+        }
+        Ok(DecodedXp3Entry::Ok {
+            rel_path: rel_path.clone(),
+            payload,
+        })
+    };
+
+    let decoded: Vec<Result<DecodedXp3Entry>> = if raw_jobs.len() >= 4 {
+        raw_jobs.par_iter().map(decode_one).collect()
+    } else {
+        raw_jobs.iter().map(decode_one).collect()
+    };
+
+    let mut out = Vec::with_capacity(raw_jobs.len());
+    let mut encrypted = 0usize;
+    for item in decoded {
+        match item? {
+            DecodedXp3Entry::Ok { rel_path, payload } => out.push((rel_path, payload)),
+            DecodedXp3Entry::Encrypted => encrypted += 1,
+        }
+    }
+    Ok((out, encrypted))
+}
+
+/// Extract matching script entries from an XP3 archive directly into memory using
+/// parallel decompression.
+pub fn extract_xp3_entries_in_memory(
+    xp3_path: &Path,
+    extensions: &[&str],
+) -> Result<(Vec<(String, Vec<u8>)>, usize)> {
+    decompress_xp3_matching_entries(xp3_path, extensions)
+}
+
 pub fn extract_xp3_scripts(
     xp3_path: &Path,
     dest_dir: &Path,
     extensions: &[&str],
     seen_by_basename: &mut HashMap<String, PathBuf>,
 ) -> Result<(usize, usize)> {
-    let entries = read_xp3_entries(xp3_path, true)?;
+    let (items, encrypted) = decompress_xp3_matching_entries(xp3_path, extensions)?;
     let mut extracted = 0usize;
-    let mut encrypted = 0usize;
-    let xp3_name = xp3_path.file_name().unwrap_or_default().to_string_lossy();
 
-    let mut fh = File::open(xp3_path)?;
-    for entry in entries {
-        let low = entry.name.to_ascii_lowercase();
-        if !extensions.iter().any(|ext| low.ends_with(ext)) {
-            continue;
-        }
-        let base_name_len = Path::new(&entry.name)
-            .file_name()
-            .map_or(0, |n| n.to_string_lossy().chars().count());
-        if entry.name.contains("$$$") || base_name_len > 180 {
-            continue;
-        }
-
-        let safe_parts: Vec<&str> = entry
-            .name
-            .split('/')
-            .filter(|p| !p.is_empty() && *p != "." && *p != "..")
-            .collect();
-        if safe_parts.is_empty() {
-            continue;
-        }
-
-        let mut payload = Vec::new();
-        let mut seg_failed_encrypted = false;
-        for seg in &entry.segments {
-            fh.seek(SeekFrom::Start(seg.start)).map_err(|e| {
-                VnccError::Extraction(format!("Failed reading {} in {xp3_name}: {e}.", entry.name))
-            })?;
-            let mut raw = vec![0u8; seg.arch_size as usize];
-            fh.read_exact(&mut raw).map_err(|e| {
-                VnccError::Extraction(format!("Failed reading {} in {xp3_name}: {e}.", entry.name))
-            })?;
-            if seg.compressed {
-                match zlib_decompress(&raw) {
-                    Ok(dec) => payload.extend_from_slice(&dec),
-                    Err(exc) => {
-                        if (entry.flags & 0x8000_0000) != 0 {
-                            seg_failed_encrypted = true;
-                            break;
-                        }
-                        return Err(VnccError::Extraction(format!(
-                            "Failed decompressing {} in {xp3_name}: {exc}. This XP3 may use cxdec/custom encryption—unpack with GARbro or KrkrExtract and use --from-extracted.",
-                            entry.name
-                        )));
-                    }
-                }
-            } else {
-                payload.extend_from_slice(&raw);
-            }
-        }
-
-        if seg_failed_encrypted {
-            encrypted += 1;
-            continue;
-        }
-
-        if !looks_like_valid_script(&entry.name, &payload) {
-            encrypted += 1;
-            continue;
-        }
-
+    for (rel_path, payload) in items {
         let mut out_path = dest_dir.to_path_buf();
-        for part in safe_parts {
+        for part in rel_path.split('/') {
             out_path.push(part);
         }
 
-        let base_key = Path::new(&entry.name)
+        let base_key = Path::new(&rel_path)
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()

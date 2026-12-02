@@ -75,11 +75,9 @@ fn first_cap(caps: &regex::Captures<'_>, indices: &[usize]) -> String {
     String::new()
 }
 
-fn parse_single_ks(ks_path: &Path, rel: String) -> std::result::Result<(Vec<ScriptUnit>, Vec<SkippedUnit>), String> {
+fn parse_ks_content(raw_content: &str, rel: String) -> (Vec<ScriptUnit>, Vec<SkippedUnit>) {
     let extra = is_extra_script(&rel);
-    let mut content = read_text_file(ks_path).map_err(|e| format!("Failed reading {rel}: {e}"))?;
-
-    content = ISCRIPT_RE.replace_all(&content, "").into_owned();
+    let mut content = ISCRIPT_RE.replace_all(raw_content, "").into_owned();
     content = AT_ISCRIPT_RE.replace_all(&content, "").into_owned();
     content = MACRO_BLOCK_RE.replace_all(&content, "").into_owned();
     content = AT_MACRO_BLOCK_RE.replace_all(&content, "").into_owned();
@@ -260,7 +258,15 @@ fn parse_single_ks(ks_path: &Path, rel: String) -> std::result::Result<(Vec<Scri
         }
     }
 
-    Ok((units, skipped))
+    (units, skipped)
+}
+
+fn parse_single_ks(
+    ks_path: &Path,
+    rel: String,
+) -> std::result::Result<(Vec<ScriptUnit>, Vec<SkippedUnit>), String> {
+    let raw = read_text_file(ks_path).map_err(|e| format!("Failed reading {rel}: {e}"))?;
+    Ok(parse_ks_content(&raw, rel))
 }
 
 pub struct KirikiriKagPlugin;
@@ -412,5 +418,97 @@ impl EnginePlugin for KirikiriKagPlugin {
             skipped,
             warnings,
         })
+    }
+
+    fn parse_game_in_memory(&self, game_dir: &Path) -> Option<Result<ParseResult>> {
+        let ctx = ScanContext::new(game_dir);
+        let xp3s = sort_xp3_archives(ctx.find_by_ext(".xp3"));
+        let mut extracted_total = 0usize;
+        let mut encrypted_total = 0usize;
+        let mut seen_by_basename: HashMap<String, String> = HashMap::new();
+        let mut files_by_rel: HashMap<String, Vec<u8>> = HashMap::new();
+
+        for xp3 in xp3s {
+            let Ok((items, enc)) = crate::engines::kirikiri_common::extract_xp3_entries_in_memory(
+                &xp3,
+                &[".ks", ".tjs", ".txt"],
+            ) else {
+                return None;
+            };
+            encrypted_total += enc;
+            for (rel, payload) in items {
+                let base_key = Path::new(&rel)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if let Some(prev) = seen_by_basename.get(&base_key) {
+                    if prev != &rel {
+                        files_by_rel.remove(prev);
+                    }
+                }
+                seen_by_basename.insert(base_key, rel.clone());
+                files_by_rel.insert(rel, payload);
+                extracted_total += 1;
+            }
+        }
+
+        for ks in ctx.find_by_ext(".ks") {
+            let Ok(bytes) = std::fs::read(&ks) else {
+                return None;
+            };
+            let rel = rel_posix(&ctx.root, &ks);
+            files_by_rel.insert(rel, bytes);
+            extracted_total += 1;
+        }
+
+        if extracted_total == 0 || encrypted_total > extracted_total {
+            return None;
+        }
+
+        let mut ks_jobs: Vec<(String, Vec<u8>)> = files_by_rel
+            .into_iter()
+            .filter(|(rel, _)| rel.to_ascii_lowercase().ends_with(".ks"))
+            .collect();
+        ks_jobs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if ks_jobs.is_empty() {
+            return Some(Ok(ParseResult {
+                warnings: vec![format!("No .ks files found in {}", game_dir.display())],
+                ..Default::default()
+            }));
+        }
+
+        let total_weight: usize = ks_jobs.iter().map(|(_, b)| b.len()).sum();
+        let batch: Vec<_> = if ks_jobs.len() >= 8 && total_weight >= 256 * 1024 {
+            ks_jobs
+                .par_iter()
+                .map(|(rel, bytes)| {
+                    let content = crate::utils::encoding::decode_bytes(bytes);
+                    parse_ks_content(&content, rel.clone())
+                })
+                .collect()
+        } else {
+            ks_jobs
+                .iter()
+                .map(|(rel, bytes)| {
+                    let content = crate::utils::encoding::decode_bytes(bytes);
+                    parse_ks_content(&content, rel.clone())
+                })
+                .collect()
+        };
+
+        let mut units = Vec::new();
+        let mut skipped = Vec::new();
+        for (u, s) in batch {
+            units.extend(u);
+            skipped.extend(s);
+        }
+
+        Some(Ok(ParseResult {
+            units,
+            skipped,
+            warnings: Vec::new(),
+        }))
     }
 }

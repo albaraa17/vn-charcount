@@ -6,6 +6,7 @@ use std::time::Duration;
 use walkdir::WalkDir;
 
 use crate::counter::{classify_text_kind, has_japanese};
+use crate::engines::siglus_native::{parse_dat_dir_native, parse_scene_pck_native};
 use crate::engines::{collect_sorted_files, rel_posix, EnginePlugin};
 use crate::error::{Result, VnccError};
 use crate::extractors::external::clear_dir;
@@ -100,7 +101,7 @@ fn strip_siglus_markup(text: &str) -> String {
     SIGLUS_RUBY_HASH_RE.replace_all(&c1, "$1").into_owned()
 }
 
-fn scene_dat_files(folder: &Path) -> Vec<PathBuf> {
+pub(crate) fn scene_dat_files(folder: &Path) -> Vec<PathBuf> {
     collect_sorted_files(folder, |p| {
         if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dat")) {
             return false;
@@ -242,19 +243,55 @@ fn run_siglus_textmap_parallel(
     run_result
 }
 
-fn parse_dat_csv_files(base_dir: &Path, csv_files: &[PathBuf]) -> ParseResult {
-    let mut units = Vec::new();
-    let mut skipped = Vec::new();
-    let mut warnings = Vec::new();
+pub(crate) fn parse_siglus_textmap_rows(
+    rel: &str,
+    rows: &[(i32, String)],
+    units: &mut Vec<ScriptUnit>,
+    skipped: &mut Vec<SkippedUnit>,
+) {
+    let extra = is_extra_script(rel);
+    let mut pending_speaker: Option<String> = None;
 
-    for csv_path in csv_files {
+    for (kind_num, raw_text) in rows {
+        let text = strip_siglus_markup(raw_text).trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+
+        if *kind_num == 1 {
+            let kind = classify_text_kind(&text, pending_speaker.as_deref(), false);
+            units.push(
+                ScriptUnit::ja(rel, kind, text)
+                    .with_speaker(pending_speaker.take())
+                    .with_extra(extra),
+            );
+        } else if *kind_num == 2 {
+            pending_speaker = Some(text.clone());
+            units.push(
+                ScriptUnit::ja(rel, UnitKind::Speaker, text.clone())
+                    .with_speaker(Some(text))
+                    .with_extra(extra),
+            );
+        } else {
+            pending_speaker = None;
+            if has_japanese(&text) {
+                skipped.push(SkippedUnit {
+                    source_file: rel.to_string(),
+                    text,
+                    reason: "siglus_other".to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn parse_dat_csv_files(base_dir: &Path, csv_files: &[PathBuf]) -> ParseResult {
+    let parse_one = |csv_path: &PathBuf| -> (Vec<ScriptUnit>, Vec<SkippedUnit>, Vec<String>) {
         let rel = rel_posix(base_dir, csv_path);
-        let extra = is_extra_script(&rel);
         let raw_bytes = match std::fs::read(csv_path) {
             Ok(b) => b,
             Err(e) => {
-                warnings.push(format!("Failed reading {rel}: {e}"));
-                continue;
+                return (Vec::new(), Vec::new(), vec![format!("Failed reading {rel}: {e}")]);
             }
         };
         let slice = raw_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw_bytes);
@@ -262,58 +299,50 @@ fn parse_dat_csv_files(base_dir: &Path, csv_files: &[PathBuf]) -> ParseResult {
         let headers = match rdr.headers() {
             Ok(h) => h.clone(),
             Err(e) => {
-                warnings.push(format!("Failed reading {rel}: {e}"));
-                continue;
+                return (Vec::new(), Vec::new(), vec![format!("Failed reading {rel}: {e}")]);
             }
         };
         let kind_col = headers.iter().position(|h| h == "kind");
         let orig_col = headers.iter().position(|h| h == "original");
 
-        let mut pending_speaker: Option<String> = None;
+        let mut rows = Vec::new();
+        let mut warns = Vec::new();
         for rec_res in rdr.records() {
             let record = match rec_res {
                 Ok(r) => r,
                 Err(e) => {
-                    warnings.push(format!("Failed reading {rel}: {e}"));
+                    warns.push(format!("Failed reading {rel}: {e}"));
                     break;
                 }
             };
             let raw_orig = orig_col.and_then(|i| record.get(i)).unwrap_or("");
             let unescaped = unescape_csv_text(raw_orig);
-            let text = strip_siglus_markup(&unescaped).trim().to_string();
-            if text.is_empty() {
-                continue;
-            }
             let kind_num: i32 = kind_col
                 .and_then(|i| record.get(i))
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(3);
-
-            if kind_num == 1 {
-                let kind = classify_text_kind(&text, pending_speaker.as_deref(), false);
-                units.push(
-                    ScriptUnit::ja(rel.clone(), kind, text)
-                        .with_speaker(pending_speaker.take())
-                        .with_extra(extra),
-                );
-            } else if kind_num == 2 {
-                pending_speaker = Some(text.clone());
-                units.push(
-                    ScriptUnit::ja(rel.clone(), UnitKind::Speaker, text.clone())
-                        .with_speaker(Some(text))
-                        .with_extra(extra),
-                );
-            } else {
-                pending_speaker = None;
-                if has_japanese(&text) {
-                    skipped.push(SkippedUnit {
-                        source_file: rel.clone(),
-                        text,
-                        reason: "siglus_other".to_string(),
-                    });
-                }
-            }
+            rows.push((kind_num, unescaped));
         }
+
+        let mut u = Vec::new();
+        let mut s = Vec::new();
+        parse_siglus_textmap_rows(&rel, &rows, &mut u, &mut s);
+        (u, s, warns)
+    };
+
+    let results: Vec<_> = if csv_files.len() >= 4 {
+        csv_files.par_iter().map(parse_one).collect()
+    } else {
+        csv_files.iter().map(parse_one).collect()
+    };
+
+    let mut units = Vec::new();
+    let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
+    for (u, s, w) in results {
+        units.extend(u);
+        skipped.extend(s);
+        warnings.extend(w);
     }
 
     ParseResult {
@@ -703,9 +732,14 @@ impl EnginePlugin for SiglusPlugin {
 
         let dat_files = scene_dat_files(script_dir);
         if !dat_files.is_empty() {
+            if let Ok(res) = parse_dat_dir_native(script_dir) {
+                if !res.units.is_empty() {
+                    return Ok(res);
+                }
+            }
             let ssu = find_tool("siglus-ssu").ok_or_else(|| {
                 VnccError::Extraction(
-                    "Found Siglus .dat files, but `siglus-ssu` is not on PATH to decode them to .dat.csv."
+                    "Found Siglus .dat files, but native decoding fell back and `siglus-ssu` is not on PATH."
                         .to_string(),
                 )
             })?;
@@ -748,5 +782,21 @@ impl EnginePlugin for SiglusPlugin {
             )],
             ..Default::default()
         })
+    }
+
+    fn parse_game_in_memory(&self, game_dir: &Path) -> Option<Result<ParseResult>> {
+        let ctx = ScanContext::new(game_dir);
+        let mut pcks = ctx.find_by_name("Scene.pck");
+        if pcks.is_empty() {
+            pcks = ctx.glob_rel("*scene*.pck");
+        }
+        for pck_path in pcks {
+            if let Ok(res) = parse_scene_pck_native(&pck_path, game_dir) {
+                if !res.units.is_empty() {
+                    return Some(Ok(res));
+                }
+            }
+        }
+        None
     }
 }
