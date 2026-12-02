@@ -12,14 +12,14 @@ Modular, engine-aware Japanese character counter for Visual Novels written in Ru
 
 - **4-Stage Pipeline**: Engine Fingerprinting → Archive Extraction → Engine-Aware Script Parsing → Canonical Counting.
 - **21 Built-in Engines**:
-  - `siglus`, `artemis`, `tyrano`, `kirikiri_psb`, `kirikiri_kag`
+  - `siglus` (native pure-Rust `Scene.pck` + `.dat` string-table/bytecode reader, with automatic `siglus-ssu` fallback for custom/packed keys), `artemis`, `tyrano`, `kirikiri_psb`, `kirikiri_kag`
   - `unity` (native pure-Rust `UnityFS`/`UnityWeb`/`UnityRaw` + `SerializedFile` `TextAsset` reader supporting Naninovel `.nani`, Utage CSV/TSV, JSON, and `#MesName` `.txt`)
   - `bgi`, `willplus`, `yuris`, `renpy`, `catsystem2`, `nscripter`, `lucasystem`, `qlie`
   - `majiro`, `leaf`, `softpal`, `typemoon`, `kogado`, `lightvn`, `ikura`
-- **External Unpacker Fallback (`--unpacker`)**: Automatically falls back to `GARbro.Console` (via `VNCC_GARBRO_CONSOLE` / [`tools/garbro_cli`](tools/garbro_cli/README.md)) or `arc_unpacker` (via `VNCC_ARC_UNPACKER`), plus `siglus-ssu` when configured, for custom-encrypted archives.
+- **External Unpacker Fallback (`--unpacker`)**: Automatically falls back to `GARbro.Console` / batched [`GarbroCli`](tools/garbro_cli/README.md) (loading `Formats.dat` once per multi-archive game via `VNCC_GARBRO_CONSOLE` / `tools/garbro_cli`) or `arc_unpacker` (`VNCC_ARC_UNPACKER`), plus `siglus-ssu` when configured, for custom-encrypted archives.
 - **`--from-extracted` Escape Hatch**: Run parsers directly on manually unpacked script folders (e.g. via GARbro GUI or `KrkrExtract`) for games with custom DRM or `cxdec`.
 - **Canonical Counting Rules**: Counts Japanese dialogue, narration, and choices (kanji, kana, iteration marks, prolonged sound mark, and alphanumerics by default—disable with `--no-include-alnum`) while excluding speaker names, furigana/ruby, punctuation, whitespace, and non-story scripts.
-- **Multi-Core Acceleration**: Parallelizes decompression and script parsing via `rayon` with deterministic ordering.
+- **High-Throughput Pipeline**: In-memory archive → parser fast path (skipping temporary disk writes on native engines), `zlib-rs` SIMD decompression, `rayon` multi-core parallelism across archive extraction and script parsing, and an 8 KB BMP kanji bitset (`KanjiSet`).
 
 ## Using `vncc-core` as a Library
 
@@ -53,13 +53,22 @@ cargo test --workspace
 cargo build --release --workspace
 # Or run:
 .\packaging\build_exe.ps1
+
+# Optional: install `vncc` globally on PATH
+cargo install --path crates/vncc-cli
 ```
+
+> **Note (PowerShell):** When running directly from `target\release\` without installing onto `PATH`, prefix the executable with `.\` (`.\vncc.exe count ...`).
 
 ## CLI Usage
 
 ```bash
-# Auto-detect engine, unpack scripts to a temp dir, parse, and count
+# Auto-detect engine and count directly (uses in-memory fast path when supported)
 vncc count "D:\VNs\SomeGame"
+
+# Count with speaker names and extra/omake scripts included, or keep unpacked scripts on disk
+vncc count "D:\VNs\SomeGame" -p with-speakers --include-extra
+vncc count "D:\VNs\SomeGame" --keep-extracted "D:\temp\unpacked"
 
 # Force external unpacker fallback (auto | native | garbro | arc_unpacker)
 vncc count "D:\VNs\EncryptedGame" --unpacker auto

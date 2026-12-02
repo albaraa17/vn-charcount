@@ -1,6 +1,6 @@
 # GARbro CLI Shim (`GarbroCli`)
 
-Optional `.NET Framework 4.8` helper that lets `vncc` call GARbro's `GameRes.dll` (and its `GameData\Formats.dat` game-key database) headlessly when `--unpacker auto` or `--unpacker garbro` hits an encrypted archive.
+Optional `.NET Framework 4.8` helper that lets `vncc` call GARbro's `GameRes.dll` (and its `GameData\Formats.dat` game-key database) headlessly when `--unpacker auto` or `--unpacker garbro` hits an encrypted archive. Supports both single-archive (`x -o <out> <arc>`) and multi-archive batch mode (`batch <manifest.tsv>`), loading `Formats.dat` once per invocation.
 
 ## Build & Configure (with GARbro Mod)
 
