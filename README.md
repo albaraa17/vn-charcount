@@ -2,6 +2,15 @@
 
 Modular, engine-aware Japanese character counter for Visual Novels written in Rust—built for counting new or unindexed titles consistently with Jiten / JPDB / TMW conventions.
 
+## Download (Windows)
+
+Grab the latest standalone Windows binaries from [**GitHub Releases**](https://github.com/albaraa17/vn-charcount/releases/latest) (`vn-charcount-v0.1.0-windows-x64.zip`, or individual `vncc.exe` / `vncc-gui.exe`)—no Python or Rust runtime required:
+
+- **`vncc-gui.exe`**: Standalone Windows `egui` desktop GUI with drag-and-drop, library scanning, per-group/per-file breakdowns, and CSV/JSON export.
+- **`vncc.exe`**: Standalone CLI (`vncc count`, `vncc detect`, `vncc engines`, `vncc doctor`, `vncc version`).
+
+> **Optional encrypted-archive fallback:** For games with custom archive encryption (e.g. `cxdec`, encrypted Qlie/YU-RIS `.pack`/`.ypf`), drop GARbro + [`GarbroCli.exe`](tools/garbro_cli/README.md) into `tools/garbro_cli/bin/garbro/` or point `VNCC_GARBRO_CONSOLE` / `VNCC_ARC_UNPACKER` to your unpacker.
+
 ## Workspace Crates
 
 - **`crates/vncc-core`** ([MIT](LICENSE)): Reusable sync Rust library (`count_path`, `parse_path`, `detect_engines`, `list_engines`, `rayon` parallelism, `Arc<AtomicBool>` cancellation, progress callbacks, and `serde`-serializable `CountReport`).
@@ -77,7 +86,7 @@ vncc count "D:\VNs\EncryptedGame" --unpacker auto
 vncc count "D:\VNs\unpacked_scripts" --engine siglus --from-extracted
 
 # Show heuristic route/group and per-file breakdowns + samples
-vncc count "D:\VNs\SomeGame" --by-group --by-file --debug-sample 20
+vncc count "D:\VNs\SomeGame" --by-group --by-file --top-files 25 --debug-sample 20
 
 # Export structured report to JSON
 vncc count "D:\VNs\SomeGame" --json report.json
@@ -85,9 +94,10 @@ vncc count "D:\VNs\SomeGame" --json report.json
 # Fingerprint a VN directory without extracting
 vncc detect "D:\VNs\SomeGame"
 
-# List all supported engines and check tool availability
+# List all supported engines, check tool availability, or print version
 vncc engines
 vncc doctor
+vncc version
 ```
 
 ## Desktop GUI
